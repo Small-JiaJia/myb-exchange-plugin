@@ -1,6 +1,7 @@
 import Cfg from '../model/Cfg.js'
 import MysApi from '../model/mys/mysApi.js'
 import Account from '../model/account.js'
+import { resolveIdentity } from '../model/identity.js'
 
 export class Query extends plugin {
   constructor () {
@@ -16,14 +17,18 @@ export class Query extends plugin {
   }
 
   get _userId () {
-    return this.e?.user_id ? String(this.e.user_id) : Account.getDefaultUserId()
+    return this._identity.userId
+  }
+
+  get _identity () {
+    return this.e?.user_id ? resolveIdentity(this.e) : resolveIdentity(null, Account.getDefaultUserId())
   }
 
   async balanceCmd () {
     const userId = this._userId
-    const accounts = await Account.listAccounts(userId)
+    const accounts = await Account.listAccounts(this._identity)
     if (!accounts.length) {
-      await this.reply('❌ 未绑定任何账号，请先使用 #绑定Cookie 绑定')
+      await this.reply('❌ 未绑定任何账号，请先使用 #扫码绑定 绑定')
       return false
     }
 
@@ -32,9 +37,8 @@ export class Query extends plugin {
     const lines = []
     for (let i = 0; i < accounts.length; i++) {
       const acc = accounts[i]
-      const mysApi = new MysApi(acc.ck, acc.device || '')
-      const stokenData = await Account.getStokenByLtuid(userId, acc.ltuid)
-      const res = await mysApi.getMybBalance(stokenData)
+      const mysApi = new MysApi(acc.cookie, acc.deviceId, acc.deviceFp, acc.deviceInfo)
+      const res = await mysApi.getMybBalance()
 
       if (res.retcode !== 0 || !res.data) {
         lines.push(`${i + 1}. ❌ ltuid ${acc.ltuid}：${res.message || '查询失败'}`)

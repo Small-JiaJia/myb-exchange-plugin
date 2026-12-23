@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import path from 'node:path'
 import Cfg from './model/Cfg.js'
 import Scheduler from './model/scheduler.js'
 import HealthCheck from './model/healthCheck.js'
@@ -33,5 +34,15 @@ export { apps }
 setTimeout(() => {
   Scheduler.init()
   HealthCheck.init()
+  const checks = [
+    { name: 'xiaoyao-cvs-plugin', rel: 'plugins/xiaoyao-cvs-plugin/model/gsCfg.js', showPath: true },
+    { name: '验证码接口', rel: 'plugins/Eevee-plugin/model/plugin-api.js', showPath: false },
+    { name: 'Lain-plugin', rel: 'plugins/Lain-plugin/index.js', showPath: true }
+  ]
+  for (const item of checks) {
+    const file = path.resolve(process.cwd(), item.rel)
+    if (fs.existsSync(file)) logger.mark(`[兑换插件]依赖就绪：${item.name}`)
+    else logger.warn(`[兑换插件]未找到 ${item.name}${item.showPath ? `（${item.rel}）` : ''}，相关能力将不可用`)
+  }
   logger.mark('--------- ∠( ᐛ 」∠)＿ 米游币兑换插件加载完成 ---------')
 }, 1000)

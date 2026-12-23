@@ -19,6 +19,8 @@ Thumbs.db
 # 用户数据（隐私，禁止上传）
 data/
 config/config.yaml
+docs/
+tests/
 
 # 临时文件
 temp/

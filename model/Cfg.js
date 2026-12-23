@@ -47,7 +47,7 @@ class Cfg {
       : `${this.configPath}/${name}.yaml`
     const cacheKey = `${type}_${name}`
     try {
-      fs.writeFileSync(file, YAML.stringify(data), 'utf8')
+      this._writeAtomic(file, YAML.stringify(data))
       delete this.config[cacheKey]
     } catch (e) {
       logger.error(`[兑换插件]写入配置 ${name}.yaml 失败: ${e.message}`)
@@ -64,6 +64,30 @@ class Cfg {
     const config = this.getYaml('config')
     _.set(config, key, value)
     this.setYaml('config', config)
+  }
+
+  /**
+   * 按点路径批量写入 config.yaml，尽量保留原文件注释与其它字段。
+   * 供 Guoba 面板保存使用；写失败会抛出，由调用方返回错误。
+   */
+  setMany (fields = {}) {
+    this.init()
+    const file = `${this.configPath}/config.yaml`
+    let doc
+    try {
+      const raw = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''
+      doc = raw ? YAML.parseDocument(raw) : new YAML.Document({})
+    } catch {
+      doc = new YAML.Document({})
+    }
+    for (const [keyPath, value] of Object.entries(fields)) {
+      const path = String(keyPath).split('.').filter(Boolean)
+      if (!path.length) continue
+      doc.setIn(path, value)
+    }
+    this._writeAtomic(file, doc.toString())
+    this.config = {}
+    return true
   }
 
   getData (name) {
@@ -84,10 +108,24 @@ class Cfg {
     const ext = name.split('.').pop()
     const content = ext === 'yaml' ? YAML.stringify(data) : JSON.stringify(data, null, 2)
     try {
-      fs.writeFileSync(file, content, 'utf8')
+      this._writeAtomic(file, content)
     } catch (e) {
       logger.error(`[兑换插件]写入数据 ${name} 失败: ${e.message}`)
       throw e
+    }
+  }
+
+  /** 临时文件 + rename，避免写到一半被读到或进程中断留下半截 JSON */
+  _writeAtomic (file, content) {
+    fs.mkdirSync(this.dataPath, { recursive: true })
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+    fs.writeFileSync(tmp, content, 'utf8')
+    try {
+      fs.renameSync(tmp, file)
+    } catch (e) {
+      // Windows 上目标被占用时 rename 偶发失败，退回覆盖并清理 tmp
+      fs.writeFileSync(file, content, 'utf8')
+      try { fs.unlinkSync(tmp) } catch {}
     }
   }
 }

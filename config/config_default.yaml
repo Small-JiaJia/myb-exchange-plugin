@@ -9,6 +9,9 @@ exchange:
   timeout: 15
   preExchangeTime: 2000
   sleepTime: 100
+  exchangeWindowMs: 5000
+  expireAfterMin: 5
+  commandTimeoutMs: 60000
 
 healthCheck:
   enable: true

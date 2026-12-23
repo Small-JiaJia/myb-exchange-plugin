@@ -1,78 +1,61 @@
 # myb-exchange-plugin
 
-米游币自动兑换插件，适用于 [TRSS-Yunzai](https://gitee.com/TimeRainStarSky/Yunzai)。
+米游币自动兑换插件，适用于 [Miao-Yunzai](https://github.com/yoimiya-kokomi/Miao-Yunzai)。
 
-支持米游社商城限时商品的自动抢兑、兑换计划管理、余额查询等功能。
+支持限时商品查看、兑换计划、到点抢兑、余额查询和收货地址管理。
+
+> 本项目后续由 AI 辅助编写，不保证兼容所有 Yunzai 分支。遇到问题请带上日志自行排查。
 
 ## 安装
 
-将本插件放置在 Yunzai 的 `plugins` 目录下：
-
 ```bash
-# 进入 Yunzai 根目录
 cd Yunzai
-
-# 克隆仓库到 plugins 目录
-git clone https://github.com/duci0007/myb-exchange-plugin.git ./plugins/myb-exchange-plugin
+git clone https://github.com/Small-JiaJia/myb-exchange-plugin.git ./plugins/myb-exchange-plugin
 ```
 
-**无需额外安装依赖**，所需 npm 包（`lodash`、`yaml`、`md5`、`node-fetch`、`oicq`）均由 Yunzai 主项目提供。
+无需额外安装依赖，使用 Yunzai 主项目提供的 npm 包。
 
-## 使用方法
+## 前置
 
-### 前置准备
+1. 配合 [xiaoyao-cvs-plugin](https://github.com/Small-JiaJia/xiaoyao-cvs-plugin) 使用，米游社凭据统一由 xiaoyao 读取和保存；先发送 `#扫码绑定` 完成绑定。
+2. QQBot 接入使用 Lain-plugin。
+3. 通过本体 `#uid` 设置各游戏主 UID，用于虚拟商品接收。
 
-1. 配合 [xiaoyao-cvs-plugin](https://github.com/Ctrlcvs/xiaoyao-cvs-plugin) 插件使用，使用米游币查询功能须先 `#扫码登陆`
-2. 使用其他功能必须有 cookie
-3. 通过 本体的`#uid`功能设置各游戏的主 UID（用于虚拟商品接收）
+## 指令
 
-### 命令列表
-
-| 命令 | 说明 |
+| 指令 | 说明 |
 | --- | --- |
-| `#米游币商品 [类别]` | 查看可兑换商品（图片列表，带序号） |
-| `#米游币兑换<类别><序号>` | 快捷添加兑换计划，例如 `#米游币兑换原神1` |
-| `#兑换计划删除<序号>` | 按列表序号删除兑换计划 |
-| `#兑换计划` | 查看我的兑换计划列表（图片输出，按账号分组） |
-| `#米游币查询` | 查询当前账号的米游币余额 |
-| `#米游币地址` | 设置/查看收货地址（实物商品） |
-| `#米游币兑换帮助` | 查看帮助菜单 |
+| `#米游币商品 [类别]` | 查看商品列表（图片 + 文字版，含商品 ID） |
+| `#米游币兑换<类别><序号>` | 按当前列表序号添加计划 |
+| `#米游币兑换 <商品ID> [UID]` | 按商品 ID 添加计划（推荐，可用 UID 指定接收角色） |
+| `#兑换计划` | 查看兑换计划 |
+| `#兑换计划删除<序号>` | 删除计划列表中的对应计划 |
+| `#米游币查询` | 查询米游币余额 |
+| `#米游币地址` | 设置/查看收货地址；群聊只显示脱敏信息 |
+| `#米游币兑换帮助` | 查看帮助 |
 
+## 配置
 
-## 常见问题
+已提供 Guoba 面板支持，可修改 `config/config.yaml` 中的主要参数，包括线程数、重试间隔、请求超时、开售窗口、兑换指令超时和健康检查周期。
 
-### 添加计划时提示"查询余额失败，跳过余额检查"
+- `exchange.exchangeWindowMs`：开售窗口持续时间，默认 `5000` 毫秒。
+- `exchange.commandTimeoutMs`：仅限制 `#米游币兑换` 指令处理时间，默认 `60000` 毫秒，不影响开售窗口持续尝试流程。
+- 面板只写本插件 `config.yaml`；米游社凭据仍由 xiaoyao 管理。
 
-未安装 xiaoyao-cvs-plugin，或该插件未保存 stoken。请先执行 `#扫码登陆` 以生成 stoken。
-不影响兑换功能，将按添加顺序进行兑换。
+## 隐私
 
-### 提示"该账号已添加过该商品的兑换计划"
+- 商品列表图片后附文字版，方便复制商品 ID。
+- 群聊中 `#米游币地址`、多地址选择和 `#兑换计划` 只显示：省/市/区县 + `****（详细地址已隐藏）`、脱敏姓名（如 `张*`）、手机号后四位（如 `****1234`）；私聊显示完整信息。
+- 群聊不依赖 QQBot 私聊权限即可完成地址选择和计划创建。
+- 日志中对地址等敏感信息做脱敏处理。
 
-同一米游社账号（同一 `ltuid`）对同一商品只允许存在一个待兑换计划。如需重新添加，请先用 `#兑换计划删除<序号>` 删除原计划。
+## 致谢
 
-### 商品列表为空
+- [Yunzai-Bot](https://github.com/Le-niao/Yunzai-Bot)
+- [Miao-Yunzai](https://github.com/yoimiya-kokomi/Miao-Yunzai)
+- [Lain-plugin](https://github.com/win-syswow64/Lain-plugin)
+- [guoba-plugin-next](https://github.com/cchanlan/guoba-plugin-next)
+- [xiaoyao-cvs-plugin](https://github.com/Ctrlcvs/xiaoyao-cvs-plugin)
+- [nonebot-plugin-mystool](https://github.com/Ljzd-PRO/nonebot-plugin-mystool)
 
-确认目标商品是否为限时商品。插件仅展示 `unlimit === false` 且有 `next_time` 的限时商品。
-
-## 关于
-
-本插件不内置过码功能，进行兑换任务时有概率遇到验证码，请自行寻找过码工具。
-
-## 联系方式
-
-QQ：2635221375
-
-## 免责声明
-
-功能仅限内部交流与小范围使用，严禁将本插件用于任何商业用途或盈利。
-
-图片与其他素材均来自于网络，仅供交流学习使用，如有侵权请联系，会立即删除。
-
-## 参考致谢
-
-
-- [Yunzai-Bot](https://github.com/Le-niao/Yunzai-Bot) - 乐神原版Yunzai
-- [TRSS-Yunzai](https://github.com/TimeRainStarSky/Yunzai) - Yunzai TRSS分支
-- [miao-plugin](https://github.com/yoimiya-kokomi/miao-plugin) - 喵喵插件
-- [xiaoyao-cvs-plugin](https://github.com/Ctrlcvs/xiaoyao-cvs-plugin) - 原神星铁图鉴插件，stoken相关功能支持
-- [nonebot-plugin-mystool](https://github.com/Ljzd-PRO/nonebot-plugin-mystool) -  NoneBot2机器人的米游社兑换插件，本插件的主要参考插件
+仅限学习交流，请勿用于商业用途。

@@ -1,7 +1,8 @@
 import _ from 'lodash'
 import md5 from 'md5'
 
-const APP_VERSION = '2.70.1'
+// 对齐 xiaoyao-cvs-plugin 当前基线（APK 2.121.0 实测旧盐仍可用）
+const APP_VERSION = '2.121.0'
 
 const salt = {
   k2: 'S9Hrn38d2b55PamfIR9BNA3Tx9sQTOem',
@@ -15,6 +16,7 @@ const api = {
   web: 'https://api-takumi.mihoyo.com',
   webNew: 'https://api-takumi.miyoushe.com',
   bbs: 'https://bbs-api.mihoyo.com',
+  bbsNew: 'https://bbs-api.miyoushe.com',
   record: 'https://api-takumi-record.mihoyo.com',
   pass: 'https://passport-api.mihoyo.com',
   deviceFp: 'https://public-data-api.mihoyo.com/device-fp/api/getFp'
@@ -25,7 +27,10 @@ const goodsApi = {
   detail: `${api.web}/mall/v1/web/goods/detail`,
   exchange: `${api.webNew}/mall/v1/web/goods/exchange`,
   address: `${api.web}/account/address/list`,
-  balance: `${api.bbs}/apihub/sapi/getUserMissionsState`
+  // 新路径 + 旧 ck；旧 sapi + stoken 也可用，但禁止交叉混用
+  balance: `${api.bbsNew}/apihub/api/getUserMissionsState`,
+  bbsCaptchaCreate: `${api.bbsNew}/misc/api/createVerification`,
+  bbsCaptchaVerify: `${api.bbsNew}/misc/api/verifyVerification`
 }
 
 const gameMap = {

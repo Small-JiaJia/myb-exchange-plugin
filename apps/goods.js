@@ -2,6 +2,8 @@ import Cfg from '../model/Cfg.js'
 import MysApi from '../model/mys/mysApi.js'
 import Account from '../model/account.js'
 import { GAME_MAP } from '../model/gameMap.js'
+import { resolveIdentity } from '../model/identity.js'
+import { resolveExchangeTime } from '../model/goodsTime.js'
 
 export class Goods extends plugin {
   constructor () {
@@ -17,7 +19,11 @@ export class Goods extends plugin {
   }
 
   get _userId () {
-    return this.e?.user_id ? String(this.e.user_id) : Account.getDefaultUserId()
+    return this._identity.userId
+  }
+
+  get _identity () {
+    return this.e?.user_id ? resolveIdentity(this.e) : resolveIdentity(null, Account.getDefaultUserId())
   }
 
   async goodsCmd () {
@@ -25,21 +31,20 @@ export class Goods extends plugin {
     const msg = e.msg.replace(/^#?米游币商品\s*/, '').trim()
 
     if (!msg) {
-      const cats = [...new Set(Object.keys(GAME_MAP))].slice(0, 14).join('、')
-      await this.reply(`请输入商品类别：\n${cats}\n\n例如：#米游币商品 原神`)
+      await this.reply('请输入商品类别：\n原神、崩坏3、星铁、未定、绝区零、米游社、崩坏2\n\n例如：#米游币商品 原神')
       return false
     }
 
     const gameKey = GAME_MAP[msg] || msg
-    const account = await Account.get(this._userId)
+    const account = await Account.get(this._identity)
     if (!account?.cookie) {
-      await this.reply('❌ 未找到 Cookie，请先使用 #绑定Cookie 绑定账号')
+      await this.reply('❌ 未找到 Cookie，请先使用 #扫码绑定 绑定账号')
       return false
     }
 
     await this.reply('⏳ 正在获取商品列表...')
 
-    const mysApi = new MysApi(account.cookie, account.device)
+    const mysApi = new MysApi(account.cookie, account.deviceId, account.deviceFp, account.deviceInfo)
     const allGoods = []
     let page = 1
 
@@ -59,7 +64,7 @@ export class Goods extends plugin {
       return false
     }
 
-    const timeGoods = allGoods.filter(g => (g.unlimit === false || g.unlimit === 0) && g.next_time)
+    const timeGoods = allGoods.filter(g => resolveExchangeTime(g) > 0)
     const displayGoods = (timeGoods.length ? timeGoods : allGoods.slice(0, 20)).slice(0, 20)
 
     // 预处理时间字段，避免在模板中调用方法
@@ -68,7 +73,7 @@ export class Goods extends plugin {
       goods_name: g.goods_name || '未命名',
       price: g.price,
       icon: g.icon || '',
-      timeText: g.next_time ? this._formatTime(g.next_time) : '不限时'
+      timeText: resolveExchangeTime(g) ? this._formatTime(resolveExchangeTime(g)) : '不限时'
     }))
 
     if (!e.runtime) {
@@ -85,7 +90,10 @@ export class Goods extends plugin {
     } catch (err) {
       logger.error(`[兑换插件]商品图片渲染失败: ${err.message}`)
       await this.reply(this._buildTextList(msg, renderGoods), true)
+      return false
     }
+    // 图片之后附带文字版，方便直接复制商品 ID
+    await this.reply(this._buildTextList(msg, renderGoods), true)
     return false
   }
 

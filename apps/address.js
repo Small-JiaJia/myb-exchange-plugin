@@ -1,9 +1,11 @@
 import Cfg from '../model/Cfg.js'
 import MysApi from '../model/mys/mysApi.js'
 import Account from '../model/account.js'
+import { resolveIdentity, contextKey } from '../model/identity.js'
+import { isPrivateEvent, formatAddressForDisplay, maskContact } from '../model/privacy.js'
 
 // TRSSYz 的 setContext/getContext/finish 不生效，用内存 Map 替代
-const pendingAddressMap = new Map() // userId -> { addresses, timer }
+const pendingAddressMap = new Map() // adapter:botId:userId -> { addresses, timer }
 
 export class Address extends plugin {
   constructor () {
@@ -21,7 +23,15 @@ export class Address extends plugin {
   }
 
   get _userId () {
-    return this.e?.user_id ? String(this.e.user_id) : Account.getDefaultUserId()
+    return this._identity.userId
+  }
+
+  get _identity () {
+    return this.e?.user_id ? resolveIdentity(this.e) : resolveIdentity(null, Account.getDefaultUserId())
+  }
+
+  get _ctxKey () {
+    return contextKey(this._identity)
   }
 
   async addressCmd () {
@@ -31,15 +41,16 @@ export class Address extends plugin {
   }
 
   async _setAddress () {
-    const account = await Account.get(this._userId)
+    const privateChat = isPrivateEvent(this.e)
+    const account = await Account.get(this._identity)
     if (!account?.cookie) {
-      await this.reply('❌ 未找到 Cookie，请先绑定账号')
+      await this.reply('❌ 未找到 Cookie，请先使用 #扫码绑定 绑定账号')
       return false
     }
 
     await this.reply('⏳ 正在获取收货地址列表...')
 
-    const mysApi = new MysApi(account.cookie, account.device)
+    const mysApi = new MysApi(account.cookie, account.deviceId, account.deviceFp, account.deviceInfo)
     const t = Math.round(new Date().getTime())
     const res = await mysApi.getAddress(t)
 
@@ -57,39 +68,47 @@ export class Address extends plugin {
     if (addrList.length === 1) {
       const addr = addrList[0]
       await this._saveAddress(addr)
-      await this.reply(`📍 已设置收货地址：\n${addr.addr_ext || addr.connect_addr}`)
+      await this.reply(this._formatAddressMsg(addr, privateChat, '已设置收货地址'))
       return false
     }
 
-    let addrMsg = '📍 请选择收货地址（发送序号）：\n\n'
+    let addrMsg = privateChat
+      ? '📍 请选择收货地址（发送序号）：\n\n'
+      : '📍 请选择收货地址（发送序号；群内仅显示脱敏信息）：\n\n'
     addrList.forEach((addr, i) => {
       const defaultTag = addr.is_default ? '【默认】' : ''
-      addrMsg += `${i + 1}. ${defaultTag}${addr.addr_ext || addr.connect_addr}\n`
-      addrMsg += `   收件人：${addr.connect_name} | ${addr.connect_mobile}\n\n`
+      const addrText = formatAddressForDisplay(addr, privateChat)
+      addrMsg += `${i + 1}. ${defaultTag}${addrText}\n`
+      const contact = privateChat
+        ? [addr.connect_name, addr.connect_mobile].filter(Boolean).join(' | ')
+        : maskContact(addr.connect_name, addr.connect_mobile)
+      if (contact) addrMsg += `   收件人：${contact}\n`
+      addrMsg += '\n'
     })
 
     await this.reply(addrMsg, true)
 
     // 用内存 Map 替代 setContext（TRSSYz 不兼容）
-    const userId = this._userId
-    this._clearPending(userId)
+    const key = this._ctxKey
+    this._clearPending(key)
     const timer = setTimeout(() => {
-      pendingAddressMap.delete(userId)
+      pendingAddressMap.delete(key)
     }, 10 * 60 * 1000) // 10 分钟超时
-    pendingAddressMap.set(userId, { addresses: addrList, timer })
+    timer.unref?.()
+    pendingAddressMap.set(key, { addresses: addrList, timer })
 
     return true
   }
 
   async selectAddress () {
-    const userId = this._userId
+    const key = this._ctxKey
     const input = this.e.msg.trim()
     const idx = parseInt(input) - 1
-    const pending = pendingAddressMap.get(userId)
+    const pending = pendingAddressMap.get(key)
     if (!pending) return false
 
     if (input === '取消') {
-      this._clearPending(userId)
+      this._clearPending(key)
       await this.reply('❌ 已取消地址设置')
       return false
     }
@@ -103,20 +122,30 @@ export class Address extends plugin {
     const addr = addresses[idx]
     await this._saveAddress(addr)
 
-    this._clearPending(userId)
-    await this.reply(`📍 已设置收货地址：\n${addr.addr_ext || addr.connect_addr}`)
+    this._clearPending(key)
+    await this.reply(this._formatAddressMsg(addr, isPrivateEvent(this.e), '已设置收货地址'))
     return false
+  }
+
+  _formatAddressMsg (addr, privateChat, title = '当前收货地址') {
+    const shownAddress = formatAddressForDisplay(addr, privateChat)
+    const contact = privateChat
+      ? [addr.connect_name, addr.connect_mobile].filter(Boolean).join(' | ')
+      : maskContact(addr.connect_name, addr.connect_mobile)
+    let msg = `📍 ${title}：\n${shownAddress}`
+    if (contact) msg += `\n收件人：${contact}`
+    return msg
   }
 
   /** 兜底处理器：TRSSYz 的 setContext 机制不生效，用此方法捕获待处理的地址选择 */
   async handlePendingAddress () {
-    const userId = this._userId
-    if (!pendingAddressMap.has(userId)) return false // 无待处理上下文，放行
+    const key = this._ctxKey
+    if (!pendingAddressMap.has(key)) return false // 无待处理上下文，放行
 
     // 如果用户发送了其他命令，取消待处理并放行
     const input = this.e.msg.trim()
     if (input.startsWith('#')) {
-      this._clearPending(userId)
+      this._clearPending(key)
       return false
     }
 
@@ -132,7 +161,15 @@ export class Address extends plugin {
   }
 
   async _saveAddress (addr) {
-    const data = { id: String(addr.id), addr_ext: addr.addr_ext || addr.connect_addr }
+    const data = {
+      id: String(addr.id),
+      addr_ext: addr.addr_ext || addr.connect_addr || '',
+      province_name: addr.province_name || '',
+      city_name: addr.city_name || '',
+      county_name: addr.county_name || '',
+      connect_name: addr.connect_name || '',
+      connect_mobile: addr.connect_mobile || ''
+    }
     const json = JSON.stringify(data)
     // Redis 缓存（30天）
     await redis.set(`myb_exchange_address:${this._userId}`, json, { EX: 30 * 24 * 3600 })
@@ -146,7 +183,7 @@ export class Address extends plugin {
     if (addrStr) {
       try {
         const addr = JSON.parse(addrStr)
-        await this.reply(`📍 当前收货地址：\n${addr.addr_ext}`)
+        await this.reply(this._formatAddressMsg(addr, isPrivateEvent(this.e), '当前收货地址'))
       } catch {
         await this.reply('⚠️ 地址数据异常，请重新设置')
       }

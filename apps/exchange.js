@@ -3,11 +3,13 @@ import ExchangePlanManager from '../model/exchangePlan.js'
 import MysApi from '../model/mys/mysApi.js'
 import Scheduler from '../model/scheduler.js'
 import Account from '../model/account.js'
-import mysTool from '../model/mys/mysTool.js'
 import { GAME_MAP, mapGameBizToKey, gameLabel } from '../model/gameMap.js'
+import { resolveIdentity, contextKey } from '../model/identity.js'
+import { validateGoodForPlan, resolveExchangeTime } from '../model/goodsTime.js'
+import { isPrivateEvent, maskContact, formatAddressForDisplay, formatFullAddress } from '../model/privacy.js'
 
 // TRSSYz 的 setContext/getContext/finish 不生效，用内存 Map 替代
-const pendingExchangeConfirmMap = new Map() // userId -> { addrList, goodsId, good, exchangeTime, useAccount, useUid, timer }
+const pendingExchangeConfirmMap = new Map() // adapter:botId:userId -> context
 
 export class Exchange extends plugin {
   constructor () {
@@ -27,10 +29,61 @@ export class Exchange extends plugin {
   }
 
   get _userId () {
-    return this.e?.user_id ? String(this.e.user_id) : Account.getDefaultUserId()
+    return this._identity.userId
+  }
+
+  get _identity () {
+    return this.e?.user_id ? resolveIdentity(this.e) : resolveIdentity(null, Account.getDefaultUserId())
+  }
+
+  get _ctxKey () {
+    return contextKey(this._identity)
+  }
+
+  async _withCommandTimeout (task, label = '商品兑换', timeoutMs) {
+    const ms = Math.max(500, Number(timeoutMs ?? Cfg.get('exchange.commandTimeoutMs', 60000)) || 60000)
+    this._commandTimedOut = false
+    this._commandDeadline = Date.now() + ms
+    let timer
+    let timedOut = false
+    const timeoutPromise = new Promise(resolve => {
+      timer = setTimeout(() => {
+        timedOut = true
+        this._commandTimedOut = true
+        resolve({ __commandTimeout: true })
+      }, ms)
+      timer.unref?.()
+    })
+    try {
+      const result = await Promise.race([
+        Promise.resolve().then(task),
+        timeoutPromise
+      ])
+      if (timedOut || result?.__commandTimeout) {
+        await this.reply(`⏱️ ${label}处理超时（超过 ${Math.max(1, Math.round(ms / 1000))} 秒），本次操作已结束，请稍后重试`)
+        return false
+      }
+      return result
+    } finally {
+      clearTimeout(timer)
+      this._commandDeadline = 0
+    }
+  }
+
+  _commandExpired () {
+    return !!this._commandTimedOut || (!!this._commandDeadline && Date.now() >= this._commandDeadline)
+  }
+
+  async _reply (msg, quote = false) {
+    if (this._commandTimedOut) return
+    return this.reply(msg, quote)
   }
 
   async exchangeCmd () {
+    return this._withCommandTimeout(() => this._exchangeCmdInner(), '商品兑换')
+  }
+
+  async _exchangeCmdInner () {
     const msg = this.e.msg.replace(/^#?米游币兑换\s*/, '').trim()
     if (!msg) return false
 
@@ -38,6 +91,9 @@ export class Exchange extends plugin {
 
     const quick = this._parseQuickAdd(msg)
     if (quick) return this._quickAdd(quick.gameKey, quick.index)
+
+    // 直接按商品 ID 添加，避免列表序号变化导致加错商品
+    if (/^\d+(?:\s+\d+)?$/.test(msg)) return this._addPlan(msg)
 
     return false
   }
@@ -63,23 +119,25 @@ export class Exchange extends plugin {
 
   async _quickAdd (gameKey, index) {
     if (index < 1 || index > 99) {
-      await this.reply('⚠️ 序号无效')
+      await this._reply('⚠️ 序号无效')
       return false
     }
     const userId = this._userId
-    const account = await Account.get(userId)
+    const account = await Account.get(this._identity)
     if (!account?.cookie) {
-      await this.reply('❌ 未找到 Cookie，请先使用 #绑定Cookie 绑定账号')
+      await this._reply('❌ 未找到 Cookie，请先使用 #扫码绑定 绑定账号')
       return false
     }
 
-    await this.reply('⏳ 正在获取商品列表...')
+    await this._reply('⏳ 正在获取商品列表...')
+    if (this._commandExpired()) return false
 
-    const mysApi = new MysApi(account.cookie, account.device)
+    const mysApi = new MysApi(account.cookie, account.deviceId, account.deviceFp, account.deviceInfo)
     const allGoods = []
     let page = 1
     while (page <= 5) {
       const res = await mysApi.getGoodList(gameKey, page, 20)
+      if (this._commandExpired()) return false
       if (res.retcode !== 0 || !res.data?.list) break
       const list = res.data.list
       if (!list.length) break
@@ -90,19 +148,20 @@ export class Exchange extends plugin {
     }
 
     if (!allGoods.length) {
-      await this.reply('❌ 未找到商品列表')
+      await this._reply('❌ 未找到商品列表')
       return false
     }
 
-    const timeGoods = allGoods.filter(g => (g.unlimit === false || g.unlimit === 0) && g.next_time)
+    const timeGoods = allGoods.filter(g => resolveExchangeTime(g) > 0)
     const displayGoods = (timeGoods.length ? timeGoods : allGoods.slice(0, 20)).slice(0, 20)
 
     if (index > displayGoods.length) {
-      await this.reply(`❌ 序号超出范围，当前共 ${displayGoods.length} 个限时商品`)
+      await this._reply(`❌ 序号超出范围，当前共 ${displayGoods.length} 个限时商品`)
       return false
     }
 
     const goodsId = displayGoods[index - 1].goods_id
+    if (this._commandExpired()) return false
     return this._addPlan(String(goodsId))
   }
 
@@ -113,42 +172,39 @@ export class Exchange extends plugin {
     const specifiedUid = parts[1] || ''
 
     if (!/^\d+$/.test(goodsId)) {
-      await this.reply('⚠️ 商品ID必须为数字')
+      await this._reply('⚠️ 商品ID必须为数字')
       return false
     }
 
     const userId = this._userId
-    const account = await Account.get(userId)
+    const account = await Account.get(this._identity)
     if (!account?.cookie) {
-      await this.reply('❌ 未找到 Cookie，请先使用 #绑定Cookie 绑定账号')
+      await this._reply('❌ 未找到 Cookie，请先使用 #扫码绑定 绑定账号')
       return false
     }
 
-    await this.reply('⏳ 正在获取商品详情...')
+    await this._reply('⏳ 正在获取商品详情...')
+    if (this._commandExpired()) return false
 
     try {
-      const mysApi = new MysApi(account.cookie, account.device)
+      const mysApi = new MysApi(account.cookie, account.deviceId, account.deviceFp, account.deviceInfo)
       const detailRes = await mysApi.getGoodDetail(goodsId)
+      if (this._commandExpired()) return false
 
       if (detailRes.retcode !== 0 || !detailRes.data) {
-        await this.reply(`❌ 获取商品详情失败：${detailRes.message || '未知错误'}`)
+        await this._reply(`❌ 获取商品详情失败：${detailRes.message || '未知错误'}`)
         return false
       }
 
       const good = detailRes.data
-      if (good.unlimit === true || good.unlimit === 1) {
-        await this.reply('❌ 该商品不是限时可兑换商品')
+      const checked = validateGoodForPlan(good)
+      if (!checked.ok) {
+        await this._reply(`❌ ${checked.reason}`)
         return false
       }
+      const exchangeTime = checked.exchangeTime
 
-      const exchangeTime = Number(good.next_time) || Number(good.start) || 0
-
-      if (exchangeTime * 1000 < Date.now()) {
-        await this.reply('❌ 该商品已过兑换时间')
-        return false
-      }
-
-      // 先确定使用哪个账号，再做重复/余额检查，避免不必要的 getFp 请求
+      // 先确定使用哪个账号，再做重复/余额检查
       let useAccount = account
       let useUid = ''
       let addr = null
@@ -157,26 +213,26 @@ export class Exchange extends plugin {
 
       // 游戏相关商品：自动用当前游戏的主 UID；用户也可在指令中带 UID 指定
       if (hasGameBiz) {
-        const gameKey = mapGameBizToKey(good.game_biz || '')
+        const gameKey = mapGameBizToKey(good.game_biz || '') || 'gs'
 
         if (specifiedUid) {
           // 校验用户指定的 UID 是否在该用户绑定列表里
-          const verifyAccount = await Account.getByUid(userId, specifiedUid, gameKey)
+          const verifyAccount = await Account.getByUid(this._identity, specifiedUid, gameKey)
           if (!verifyAccount?.cookie) {
-            await this.reply(`❌ 未找到 UID ${specifiedUid} 对应的账号 Cookie\n请确认该 UID 已通过 #绑定uid 绑定`)
+            await this._reply(`❌ 未找到 UID ${specifiedUid} 对应的账号 Cookie\n请确认该 UID 已通过 #绑定uid 绑定`)
             return false
           }
           useUid = String(specifiedUid)
           useAccount = verifyAccount
         } else {
           // 直接读取本体绑定的当前游戏主 UID
-          const gameAccount = await Account.get(userId, gameKey || 'gs')
+          const gameAccount = await Account.get(this._identity, gameKey || 'gs')
           if (!gameAccount?.cookie) {
-            await this.reply(`❌ 未找到当前${gameLabel(gameKey)}账号\n请先使用 #绑定uid 切换账号，或在指令中带上 UID`)
+            await this._reply(`❌ 未找到当前${gameLabel(gameKey)}账号\n请先使用 #绑定uid 切换账号，或在指令中带上 UID`)
             return false
           }
           if (!gameAccount.uid) {
-            await this.reply('❌ 未找到当前选中 UID\n请先使用 #绑定uid 切换账号')
+            await this._reply('❌ 未找到当前选中 UID\n请先使用 #绑定uid 切换账号')
             return false
           }
           useUid = String(gameAccount.uid)
@@ -186,32 +242,50 @@ export class Exchange extends plugin {
 
       // 始终拉取收货地址（实物商品需要，虚拟商品有地址也不影响）
       {
-        const mysApi2 = new MysApi(account.cookie, account.device)
+        const mysApi2 = new MysApi(account.cookie, account.deviceId, account.deviceFp, account.deviceInfo)
         const addrRes = await mysApi2.getAddress(Math.round(Date.now()))
+        if (this._commandExpired()) return false
         if (addrRes.retcode === 0 && addrRes.data?.list?.length) {
           const addrList = addrRes.data.list
 
           if (addrList.length === 1) {
             // 只有一个地址，直接使用
-            addr = { id: String(addrList[0].id), addr_ext: addrList[0].addr_ext || addrList[0].connect_addr }
+            addr = {
+              id: String(addrList[0].id),
+              addr_ext: addrList[0].addr_ext || addrList[0].connect_addr || '',
+              province_name: addrList[0].province_name || '',
+              city_name: addrList[0].city_name || '',
+              county_name: addrList[0].county_name || '',
+              connect_name: addrList[0].connect_name || '',
+              connect_mobile: addrList[0].connect_mobile || ''
+            }
           } else {
-            // 多个地址：展示当前缓存地址，让用户确认或选择
             const cachedAddr = await this._getAddress()
-            let addrMsg = '📍 检测到多个收货地址，请确认使用哪个：\n\n'
+            const privateChat = isPrivateEvent(this.e)
+            // 群聊不展示完整地址与收件人/手机号；只展示脱敏信息并允许按序号选择
+            let addrMsg = privateChat
+              ? '📍 检测到多个收货地址，请确认使用哪个：\n\n'
+              : '📍 检测到多个收货地址（群内仅显示脱敏信息），请发送序号选择：\n\n'
             addrList.forEach((a, i) => {
               const isCurrent = cachedAddr && String(a.id) === String(cachedAddr.id)
-              addrMsg += `${i + 1}. ${isCurrent ? '【当前】' : ''}${a.addr_ext || a.connect_addr}\n`
-              addrMsg += `   ${a.connect_name} ${a.connect_mobile}\n\n`
+              const addrText = formatAddressForDisplay(a, privateChat)
+              addrMsg += `${i + 1}. ${isCurrent ? '【当前】' : ''}${addrText}\n`
+              const contact = privateChat
+                ? [a.connect_name, a.connect_mobile].filter(Boolean).join(' | ')
+                : maskContact(a.connect_name, a.connect_mobile)
+              if (contact) addrMsg += `   收件人：${contact}\n`
+              addrMsg += '\n'
             })
             addrMsg += '发送序号选择地址，或发送"取消"退出'
-            await this.reply(addrMsg, true)
+            await this._reply(addrMsg, true)
             // 用内存 Map 存储待确认上下文（TRSSYz 的 setContext 不生效）
-            const userId = this._userId
-            this._clearPendingExchangeConfirm(userId)
+            const key = this._ctxKey
+            this._clearPendingExchangeConfirm(key)
             const timer = setTimeout(() => {
-              pendingExchangeConfirmMap.delete(userId)
+              pendingExchangeConfirmMap.delete(key)
             }, 10 * 60 * 1000)
-            pendingExchangeConfirmMap.set(userId, {
+            timer.unref?.()
+            pendingExchangeConfirmMap.set(key, {
               addrList, goodsId, good, exchangeTime,
               useAccount, useUid, timer
             })
@@ -222,11 +296,12 @@ export class Exchange extends plugin {
       }
 
       // 单地址/无地址：直接进入公共创建流程
+      if (this._commandExpired()) return false
       await this._finalizePlan({ goodsId, good, exchangeTime, useAccount, useUid, addr })
       return false
     } catch (e) {
       logger.error(`[兑换插件]添加兑换计划异常: ${e.message}`)
-      await this.reply(`❌ 添加兑换计划时发生错误：${e.message}\n请检查账号状态或稍后再试`)
+      await this._reply(`❌ 添加兑换计划时发生错误：${e.message}\n请检查账号状态或稍后再试`)
       return false
     }
   }
@@ -241,13 +316,13 @@ export class Exchange extends plugin {
 
   /** 用户多地址时的确认回调（原 setContext 方式，现改为兜底规则触发） */
   async handlePendingExchangeConfirm () {
-    const userId = this._userId
-    if (!pendingExchangeConfirmMap.has(userId)) return false
+    const key = this._ctxKey
+    if (!pendingExchangeConfirmMap.has(key)) return false
 
     const input = this.e.msg.trim()
     // 如果用户发送了其他命令，取消待处理并放行
     if (input.startsWith('#')) {
-      this._clearPendingExchangeConfirm(userId)
+      this._clearPendingExchangeConfirm(key)
       return false
     }
 
@@ -263,13 +338,13 @@ export class Exchange extends plugin {
   }
 
   async _confirmExchangeAddress (input) {
-    const userId = this._userId
-    const ctx = pendingExchangeConfirmMap.get(userId)
+    const key = this._ctxKey
+    const ctx = pendingExchangeConfirmMap.get(key)
     if (!ctx) return false
 
     if (input === '取消') {
-      this._clearPendingExchangeConfirm(userId)
-      await this.reply('❌ 已取消添加兑换计划')
+      this._clearPendingExchangeConfirm(key)
+      await this._reply('❌ 已取消添加兑换计划')
       return false
     }
 
@@ -277,25 +352,33 @@ export class Exchange extends plugin {
     const { addrList, goodsId, good, exchangeTime, useAccount, useUid } = ctx
 
     if (isNaN(idx) || idx < 0 || idx >= addrList.length) {
-      await this.reply(`⚠️ 序号无效，请输入 1~${addrList.length} 或发送"取消"`)
+      await this._reply(`⚠️ 序号无效，请输入 1~${addrList.length} 或发送"取消"`)
       return true
     }
 
     const chosen = addrList[idx]
-    const addr = { id: String(chosen.id), addr_ext: chosen.addr_ext || chosen.connect_addr }
+    const addr = {
+      id: String(chosen.id),
+      addr_ext: chosen.addr_ext || chosen.connect_addr || '',
+      province_name: chosen.province_name || '',
+      city_name: chosen.city_name || '',
+      county_name: chosen.county_name || '',
+      connect_name: chosen.connect_name || '',
+      connect_mobile: chosen.connect_mobile || ''
+    }
 
     // 同时更新地址缓存
-    const key = `myb_exchange_address:${userId}`
-    await redis.set(key, JSON.stringify(addr), { EX: 30 * 24 * 3600 })
-    Cfg.setData(`address_${userId}.json`, addr)
+    const addrKey = `myb_exchange_address:${this._userId}`
+    await redis.set(addrKey, JSON.stringify(addr), { EX: 30 * 24 * 3600 })
+    Cfg.setData(`address_${this._userId}.json`, addr)
 
-    this._clearPendingExchangeConfirm(userId)
+    this._clearPendingExchangeConfirm(key)
 
     try {
       await this._finalizePlan({ goodsId, good, exchangeTime, useAccount, useUid, addr })
     } catch (e) {
       logger.error(`[兑换插件]确认地址后创建计划异常: ${e.message}`)
-      await this.reply(`❌ 创建计划时发生错误：${e.message}`)
+      await this._reply(`❌ 创建计划时发生错误：${e.message}`)
     }
     return false
   }
@@ -306,10 +389,10 @@ export class Exchange extends plugin {
    */
   async _finalizePlan ({ goodsId, good, exchangeTime, useAccount, useUid, addr }) {
     const userId = this._userId
-    const account = await Account.get(userId)
+    const identity = this._identity
 
-    if (ExchangePlanManager.hasPendingByGoodsId(userId, goodsId, useAccount.ltuid)) {
-      await this.reply(
+    if (ExchangePlanManager.hasPendingByGoodsId(identity, goodsId, useAccount.ltuid)) {
+      await this._reply(
         `❌ 该账号已添加过该商品的兑换计划，不能重复添加\n\n` +
         `📦 商品：${good.goods_name || '未命名'}\n` +
         `💰 价格：${good.price} 米游币\n` +
@@ -318,16 +401,16 @@ export class Exchange extends plugin {
       return
     }
 
-    const balanceMysApi = new MysApi(useAccount.cookie, useAccount.device)
-    const stokenData = await Account.getStokenByLtuid(userId, useAccount.ltuid)
-    const balanceRes = await balanceMysApi.getMybBalance(stokenData)
+    const balanceMysApi = new MysApi(useAccount.cookie, useAccount.deviceId, useAccount.deviceFp, useAccount.deviceInfo)
+    const balanceRes = await balanceMysApi.getMybBalance()
+    if (this._commandExpired()) return
     if (balanceRes.retcode === 0 && balanceRes.data) {
       const currentBalance = balanceRes.data.total_points ?? 0
       const pendingPlans = ExchangePlanManager.listPendingByLtuid(useAccount.ltuid)
       const occupied = pendingPlans.reduce((sum, p) => sum + (Number(p.price) || 0), 0)
       const available = currentBalance - occupied
       if (good.price > available) {
-        await this.reply(
+        await this._reply(
           `❌ 当前米游币数量不足以兑换该商品，添加失败\n\n` +
           `💰 当前余额：${currentBalance}\n` +
           `📌 已占用：${occupied}（${pendingPlans.length} 个待兑换计划）\n` +
@@ -344,13 +427,14 @@ export class Exchange extends plugin {
 
     const planData = {
       goodsId: String(goodsId),
-      goodsName: good.goods_name || '未命名',
+      goodsName: good.goods_name || good.name || '未命名',
       price: good.price || 0,
       exchangeTime,
       gameBiz: good.game_biz || '',
       ltuid: useAccount.ltuid,
-      deviceId: useAccount.device || account?.device || mysTool.getDeviceGuid(),
-      deviceFp: ''
+      identity,
+      route: identity.route,
+      aliases: identity.aliases
     }
 
     // 同时存储 UID 和地址（实物商品可能同时需要两者）
@@ -360,14 +444,14 @@ export class Exchange extends plugin {
     }
     if (addr) {
       planData.addressId = addr.id
-      planData.addressText = addr.addr_ext
+      planData.addressText = formatFullAddress(addr)
+      planData.addressProvince = addr.province_name || ''
+      planData.addressCity = addr.city_name || ''
+      planData.addressCounty = addr.county_name || ''
     }
 
-    const fpMysApi = new MysApi(useAccount.cookie, planData.deviceId)
-    const fp = await fpMysApi.getFp()
-    if (fp) planData.deviceFp = fp
-
-    const plan = ExchangePlanManager.addPlan(userId, planData)
+    if (this._commandExpired()) return
+    const plan = ExchangePlanManager.addPlan(identity, planData)
     const scheduled = Scheduler.schedulePlan(plan)
 
     let replyMsg =
@@ -376,20 +460,31 @@ export class Exchange extends plugin {
       `💰 价格：${plan.price} 米游币\n` +
       `⏰ 开兑时间：${this._formatTime(plan.exchangeTime)}\n`
     if (planData.gameUid) replyMsg += `🎮 接收 UID：${planData.gameUid}\n`
-    if (planData.addressText) replyMsg += `📍 收货地址：${planData.addressText}\n`
+    if (planData.addressText) {
+      const privateChat = isPrivateEvent(this.e)
+      const shownAddress = addr
+        ? formatAddressForDisplay(addr, privateChat)
+        : formatAddressForDisplay(planData.addressText, privateChat)
+      const contact = privateChat
+        ? [addr?.connect_name, addr?.connect_mobile].filter(Boolean).join(' | ')
+        : maskContact(addr?.connect_name, addr?.connect_mobile)
+      replyMsg += `📍 收货地址：${shownAddress}${privateChat ? '' : '（已脱敏）'}\n`
+      if (contact) replyMsg += `👤 收件人：${contact}\n`
+    }
     replyMsg += scheduled
       ? '\n💡 将在开兑前自动开始抢兑'
       : '\n⚠️ 该商品已过开兑时间，不会自动抢兑'
-    await this.reply(replyMsg, true)
+    await this._reply(replyMsg, true)
   }
 
   async _getOrderedPlans (userId) {
-    const plans = ExchangePlanManager.listUserPlans(userId)
+    const privateChat = isPrivateEvent(this.e)
+    const plans = ExchangePlanManager.listUserPlans(this._identity)
     if (!plans.length) {
       return { groups: [], flatList: [], total: 0, accountCount: 0 }
     }
 
-    const accounts = await Account.listAccounts(userId)
+    const accounts = await Account.listAccounts(this._identity)
     const ltuidOrder = accounts.map(a => a.ltuid)
 
     const groupsMap = {}
@@ -418,7 +513,17 @@ export class Exchange extends plugin {
         return {
           ...p,
           globalIndex,
-          timeText: this._formatTime(p.exchangeTime)
+          timeText: this._formatTime(p.exchangeTime),
+          addressText: privateChat
+            ? (p.addressText || '')
+            : (p.addressText
+                ? formatAddressForDisplay({
+                    province_name: p.addressProvince,
+                    city_name: p.addressCity,
+                    county_name: p.addressCounty,
+                    addr_ext: p.addressText
+                  }, false)
+                : '')
         }
       })
       groups.push({
@@ -436,35 +541,35 @@ export class Exchange extends plugin {
     const msg = this.e.msg.replace(/^#?兑换计划删除\s*/, '').trim()
     const idx = parseInt(msg)
     if (isNaN(idx) || idx < 1) {
-      await this.reply('⚠️ 请输入正确的序号\n例如：#兑换计划删除2')
+      await this._reply('⚠️ 请输入正确的序号\n例如：#兑换计划删除2')
       return false
     }
     const { flatList, total } = await this._getOrderedPlans(this._userId)
     if (!total) {
-      await this.reply('📋 你还没有兑换计划')
+      await this._reply('📋 你还没有兑换计划')
       return false
     }
     if (idx > total) {
-      await this.reply(`❌ 序号超出范围，当前共 ${total} 个兑换计划`)
+      await this._reply(`❌ 序号超出范围，当前共 ${total} 个兑换计划`)
       return false
     }
     const plan = flatList[idx - 1]
     Scheduler.cancelPlan(plan.id)
-    ExchangePlanManager.removePlan(this._userId, plan.id)
-    await this.reply(`🗑️ 已删除第 ${idx} 个兑换计划：${plan.goodsName}`)
+    ExchangePlanManager.removePlan(this._identity, plan.id)
+    await this._reply(`🗑️ 已删除第 ${idx} 个兑换计划：${plan.goodsName}`)
     return false
   }
 
   async listPlans () {
     const { groups, total, accountCount } = await this._getOrderedPlans(this._userId)
     if (!total) {
-      await this.reply('📋 你还没有兑换计划\n使用 #米游币商品 <类别> 查看商品，再用 #米游币兑换<类别><序号> 添加')
+      await this._reply('📋 你还没有兑换计划\n使用 #米游币商品 <类别> 查看商品，再用 #米游币兑换<类别><序号> 添加')
       return false
     }
 
     const e = this.e
     if (!e.runtime) {
-      await this.reply(this._buildTextPlanList(groups, total, accountCount), true)
+      await this._reply(this._buildTextPlanList(groups, total, accountCount), true)
       return false
     }
 
@@ -477,7 +582,7 @@ export class Exchange extends plugin {
       })
     } catch (err) {
       logger.error(`[兑换插件]计划图片渲染失败: ${err.message}`)
-      await this.reply(this._buildTextPlanList(groups, total, accountCount), true)
+      await this._reply(this._buildTextPlanList(groups, total, accountCount), true)
     }
     return false
   }
