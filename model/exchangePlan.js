@@ -69,6 +69,7 @@ class ExchangePlanManager {
       addressCounty: plan.addressCounty || '',
       status: 'pending',
       result: null,
+      attempts: [],
       createdAt: Date.now()
     }
     this.plans.push(newPlan)

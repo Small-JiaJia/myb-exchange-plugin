@@ -2,6 +2,7 @@ import fetch from 'node-fetch'
 import https from 'node:https'
 import mysTool from './mysTool.js'
 import Cfg from '../Cfg.js'
+import clock from '../clock.js'
 
 const VERIFY_KEY = 'bll8iq97cem8'
 
@@ -69,7 +70,7 @@ export default class MysApi {
       'Accept-Language': 'zh-CN,zh-Hans;q=0.9',
       Connection: 'keep-alive',
       'Content-Type': 'application/json',
-      Host: 'api-takumi.miyoushe.com',
+      Host: 'bbs-api.miyoushe.com',
       Origin: 'https://webstatic.miyoushe.com',
       Referer: 'https://webstatic.miyoushe.com/',
       'User-Agent': this.userAgent,
@@ -126,12 +127,14 @@ export default class MysApi {
     const timeoutMs = Number(Cfg.get('exchange.timeout', 15)) * 1000
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
+    const startedAt = Date.now()
     try {
       const res = await fetch(url, {
         ...options,
         agent: keepAliveAgent,
         signal: controller.signal
       })
+      clock.observeServerDate(res.headers?.get?.('date'), startedAt, Date.now())
       clearTimeout(timer)
 
       if (res.status === 429) {
@@ -245,7 +248,7 @@ export default class MysApi {
       const timer = setTimeout(() => controller.abort(), 3000)
       const start = Date.now()
       const url = `${mysTool.goodsApi.list}?app_id=1&point_sn=myb&page_size=1&page=1`
-      await fetch(url, {
+      const res = await fetch(url, {
         method: 'GET',
         agent: keepAliveAgent,
         signal: controller.signal,
@@ -253,7 +256,8 @@ export default class MysApi {
           Host: new URL(mysTool.goodsApi.list).host,
           'User-Agent': this.userAgent
         }
-      }).catch(() => {})
+      }).catch(() => null)
+      if (res) clock.observeServerDate(res.headers?.get?.('date'), start, Date.now())
       clearTimeout(timer)
       this.lastRtt = Date.now() - start
     } catch {

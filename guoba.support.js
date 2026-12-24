@@ -30,12 +30,14 @@ const FIELDS = [
     default: 'info'
   },
   { field: 'exchange.threadCount', type: 'int', min: 1, max: 10, default: 3 },
+  { field: 'exchange.accountConcurrency', type: 'int', min: 1, max: 10, default: 1 },
   { field: 'exchange.retryCount', type: 'int', min: 0, max: 20, default: 2 },
   { field: 'exchange.retryInterval', type: 'int', min: 50, max: 10000, default: 200 },
   { field: 'exchange.timeout', type: 'number', min: 1, max: 120, default: 15 },
   { field: 'exchange.preExchangeTime', type: 'int', min: 0, max: 60000, default: 2000 },
   { field: 'exchange.sleepTime', type: 'int', min: 0, max: 5000, default: 100 },
   { field: 'exchange.exchangeWindowMs', type: 'int', min: 1000, max: 60000, default: 5000 },
+  { field: 'exchange.boundaryGraceMs', type: 'int', min: 0, max: 10000, default: 3000 },
   { field: 'exchange.expireAfterMin', type: 'int', min: 1, max: 1440, default: 5 },
   { field: 'exchange.commandTimeoutMs', type: 'int', min: 1000, max: 600000, default: 60000 },
   { field: 'healthCheck.enable', type: 'bool', default: true },
@@ -111,7 +113,14 @@ export function supportGuoba () {
         {
           field: 'exchange.threadCount',
           label: '兑换线程数',
-          bottomHelpMessage: '同账号并发请求上限，默认 3；太高容易触发 1028 风控',
+          bottomHelpMessage: '启动的兑换线程数量，默认 3；同账号真正并发还受“同账号并发上限”限制',
+          component: 'InputNumber',
+          componentProps: { min: 1, max: 10, step: 1 }
+        },
+        {
+          field: 'exchange.accountConcurrency',
+          label: '同账号并发上限',
+          bottomHelpMessage: '同一米游社账号同时发出的请求数，默认 1；超过线程数时按线程数上限执行',
           component: 'InputNumber',
           componentProps: { min: 1, max: 10, step: 1 }
         },
@@ -156,6 +165,13 @@ export function supportGuoba () {
           bottomHelpMessage: '开售后的持续尝试窗口，默认 5000ms；不会被指令超时影响',
           component: 'InputNumber',
           componentProps: { min: 1000, max: 60000, step: 500 }
+        },
+        {
+          field: 'exchange.boundaryGraceMs',
+          label: '开售边界容错（毫秒）',
+          bottomHelpMessage: '开售后该时间内收到 -2102/-2001/2026 暂不判定失败，继续按原节奏尝试；默认 3000ms',
+          component: 'InputNumber',
+          componentProps: { min: 0, max: 10000, step: 500 }
         },
         {
           field: 'exchange.expireAfterMin',

@@ -75,24 +75,31 @@ async function sendToRoute (route, msg) {
 }
 
 async function notifyPlan (plan, msg) {
+  const label = plan?.goodsName || plan?.id || '计划'
+  const fail = (reason) => {
+    const text = String(reason || '未知原因')
+    logger.error(`[兑换插件]通知发送失败（${label}）：${text}`)
+    return { ok: false, reason: text }
+  }
   let route = plan?.route
   if (!route) {
     // 旧计划没有 route：只在能按字符串 ID 找到好友时尝试，不做 Number 转换
     const legacyId = String(plan?.identity?.userId || plan?.userId || '')
-    if (!legacyId || legacyId === 'stdin') return { ok: false, reason: '旧计划缺少通知路由' }
+    if (!legacyId || legacyId === 'stdin') return fail('旧计划缺少通知路由')
+    let lastError = ''
     for (const { bot } of getBots()) {
       if (typeof bot.pickFriend !== 'function') continue
       try {
         await bot.pickFriend(legacyId).sendMsg(msg)
         return { ok: true }
-      } catch {}
+      } catch (e) {
+        lastError = e?.message || String(e)
+      }
     }
-    return { ok: false, reason: '旧计划缺少通知路由，无法主动推送' }
+    return fail(`旧计划缺少通知路由，无法主动推送${lastError ? `（${lastError}）` : ''}`)
   }
   const res = await sendToRoute(route, msg)
-  if (!res.ok) {
-    logger.warn(`[兑换插件]通知发送失败（${plan?.goodsName || plan?.id || '计划'}）：${res.reason}`)
-  }
+  if (!res.ok) return fail(res.reason)
   return res
 }
 

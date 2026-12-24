@@ -25,7 +25,8 @@ const api = {
 const goodsApi = {
   list: `${api.web}/mall/v1/web/goods/list`,
   detail: `${api.web}/mall/v1/web/goods/detail`,
-  exchange: `${api.webNew}/mall/v1/web/goods/exchange`,
+  // xhh-TL 当前使用的新版兑换路径；已用无效商品 ID 验证可达并返回 -2109
+  exchange: `https://bbs-api.miyoushe.com/common/homushop/v1/web/goods/exchange`,
   address: `${api.web}/account/address/list`,
   // 新路径 + 旧 ck；旧 sapi + stoken 也可用，但禁止交叉混用
   balance: `${api.bbsNew}/apihub/api/getUserMissionsState`,

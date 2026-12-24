@@ -596,7 +596,8 @@ export class Exchange extends plugin {
         const statusText = {
           pending: '⏳ 待兑换',
           success: '✅ 兑换成功',
-          failed: '❌ 兑换失败'
+          failed: '❌ 兑换失败',
+          uncertain: '⚠️ 结果未确认'
         }[plan.status] || plan.status
         msg += `${plan.globalIndex}. 📦 ${plan.goodsName}\n`
         msg += `   💰 ${plan.price} 米游币 | ${statusText}\n`

@@ -27,6 +27,7 @@
           <div class="plan-icon">
             {{if plan.status === 'success'}}✅
             {{else if plan.status === 'failed'}}❌
+            {{else if plan.status === 'uncertain'}}⚠️
             {{else}}⏳{{/if}}
           </div>
           <div class="plan-info">
@@ -49,6 +50,7 @@
           <div class="plan-status">
             {{if plan.status === 'success'}}兑换成功
             {{else if plan.status === 'failed'}}兑换失败
+            {{else if plan.status === 'uncertain'}}结果未确认
             {{else}}待兑换{{/if}}
           </div>
         </div>

@@ -6,13 +6,20 @@
  * - 10101 是限额；-429 是限流；-2102/-2001/2026 是确定性失败。
  */
 
-export const TERMINAL_CODES = new Set([-2102, -2001, 2026])
+export const TERMINAL_CODES = new Set([-2102, -2001, 2026, -2109, -2105])
+export const BOUNDARY_AMBIGUOUS_CODES = new Set([-2102, -2001, 2026])
 export const CHALLENGE_CODES = new Set([1034, 1028, 5003, 10035, 10041])
 export const SIGNATURE_CODES = new Set([-10001, -3001])
 export const LIMIT_CODES = new Set([10101])
+export const AUTH_CODES = new Set([-100, -101, 10001])
+
+const VERIFY_MSG = /验证码|验证失败|安全验证|风险|风控/
+const RATE_MSG = /频繁|频率|限流|too many/i
+const RETRY_MSG = /未开始|未开放|尚未|稍后重试|繁忙/
+const FAIL_MSG = /余额|米游币不足|库存不足|已售罄|兑完|兑换上限|已兑换|次数|等级|地址/
 
 export function isLoginExpired (res) {
-  return Number(res?.retcode) === -100
+  return AUTH_CODES.has(Number(res?.retcode))
 }
 
 export function isChallenge (res) {
@@ -25,6 +32,7 @@ export function isHighRisk (res) {
 
 export function classifyResult (res) {
   const retcode = Number(res?.retcode)
+  const message = String(res?.message || '')
   if (retcode === 0) return { kind: 'success', retryable: false, terminal: false }
   if (res?.timeout || res?.error || retcode === -1 || retcode === -2) {
     return { kind: 'network', retryable: true, terminal: false }
@@ -32,18 +40,20 @@ export function classifyResult (res) {
   if (SIGNATURE_CODES.has(retcode)) {
     return { kind: 'signature', retryable: false, terminal: true }
   }
-  if (retcode === -100) {
+  if (CHALLENGE_CODES.has(retcode) || VERIFY_MSG.test(message)) {
+    return { kind: 'challenge', retryable: true, challenge: true, highRisk: retcode === 1028, terminal: false }
+  }
+  if (retcode === 429 || retcode === -429 || res?.rateLimited || RATE_MSG.test(message)) {
+    return { kind: 'rateLimit', retryable: true, terminal: false }
+  }
+  if (AUTH_CODES.has(retcode)) {
     return { kind: 'auth', retryable: true, refreshable: true, terminal: false }
   }
   if (LIMIT_CODES.has(retcode)) {
     return { kind: 'limit', retryable: false, terminal: true }
   }
-  if (CHALLENGE_CODES.has(retcode)) {
-    return { kind: 'challenge', retryable: true, challenge: true, highRisk: retcode === 1028, terminal: false }
-  }
-  if (retcode === -429 || res?.rateLimited) {
-    return { kind: 'rateLimit', retryable: true, terminal: false }
-  }
+  if (RETRY_MSG.test(message)) return { kind: 'retryableMessage', retryable: true, terminal: false }
+  if (FAIL_MSG.test(message)) return { kind: 'terminal', retryable: false, terminal: true }
   if (retcode === -2106) {
     return { kind: 'notOpenYet', retryable: true, terminal: false }
   }
@@ -64,7 +74,9 @@ export function failureMessage (res, kind) {
   if (kind === 'challenge') return `触发验证码/风控（retcode=${retcode}）：${res?.message || ''}`
   if (kind === 'terminal' && retcode === -2102) return `商品库存不足或暂未开售（retcode=-2102）`
   if (kind === 'terminal' && retcode === -2001) return `商品已售罄或已失效（retcode=-2001）`
-  if (kind === 'terminal' && retcode === 2026) return `商品不在兑换期（retcode=2026）`
+  if (kind === 'terminal' && retcode === 2026) return `商品当前不可兑换（retcode=2026）`
+  if (kind === 'terminal' && retcode === -2109) return `商品不存在（retcode=-2109）`
+  if (kind === 'terminal' && retcode === -2105) return `商品已下架或失效（retcode=-2105）`
   return res?.message || `兑换失败（retcode=${Number.isFinite(retcode) ? retcode : '?'}）`
 }
 

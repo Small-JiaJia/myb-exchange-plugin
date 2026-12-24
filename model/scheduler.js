@@ -4,10 +4,11 @@ import MysApi from './mys/mysApi.js'
 import Account from './credentials.js'
 import Notifier from './notifier.js'
 import CaptchaProvider from './captcha/provider.js'
-import { classifyResult, failureMessage } from './errorPolicy.js'
+import { classifyResult, failureMessage, BOUNDARY_AMBIGUOUS_CODES } from './errorPolicy.js'
 import { mapGameBizToKey } from './gameMap.js'
 import { planIdentity } from './identity.js'
 import { maskAddress } from './privacy.js'
+import clock from './clock.js'
 
 const EXCHANGE_START_GRACE_MS = 3000
 const DEFAULT_EXCHANGE_WINDOW_MS = 5000
@@ -61,13 +62,24 @@ class ExchangeScheduler {
   }
 
   init () {
+    void this._init()
+  }
+
+  async _init () {
+    try {
+      await new MysApi('').warmup()
+    } catch {
+      // 校准失败继续用本地时间
+    }
     this.cleanupExpired()
     this.rescheduleAll()
+    const offset = clock.getOffset()
+    if (Math.abs(offset) >= 500) logger.mark(`[兑换插件]已按官方响应时间校准时钟偏差 ${Math.round(offset)}ms`)
   }
 
   cleanupExpired () {
     const expireAfterMs = Number(Cfg.get('exchange.expireAfterMin', 5)) * 60 * 1000
-    const now = Date.now()
+    const now = clock.now()
     for (const plan of ExchangePlanManager.listAll()) {
       if (!plan.exchangeTime) continue
       if (now >= plan.exchangeTime * 1000 + expireAfterMs) {
@@ -85,7 +97,7 @@ class ExchangeScheduler {
   }
 
   schedulePlan (plan) {
-    const now = Date.now()
+    const now = clock.now()
     const exchangeTimeMs = Number(plan.exchangeTime) * 1000
     const preTime = Number(Cfg.get('exchange.preExchangeTime', 2000))
     const windowMs = Number(Cfg.get('exchange.exchangeWindowMs', DEFAULT_EXCHANGE_WINDOW_MS))
@@ -219,8 +231,8 @@ class ExchangeScheduler {
         captchaUsed: false
       }
 
-      const leadMs = Math.min(Math.round((warmupMysApi.lastRtt || 0) / 2), 300)
-      const remainMs = plan.exchangeTime * 1000 - leadMs - Date.now()
+      // 不提前发 POST：等到服务端校准时间到达开售点
+      const remainMs = plan.exchangeTime * 1000 - clock.now()
       if (remainMs > 0) await new Promise(r => setTimeout(r, remainMs))
 
       const tasks = []
@@ -245,13 +257,33 @@ class ExchangeScheduler {
         }
       }
 
+      const attempts = results.map(r => ({
+        thread: r?.thread ?? null,
+        success: !!r?.success,
+        retcode: r?.retcode ?? null,
+        message: String(r?.message || '').slice(0, 160),
+        elapsed: Number(r?.elapsed) || 0,
+        loginExpired: !!r?.loginExpired,
+        timeout: !!r?.timeout,
+        boundaryAmbiguous: !!r?.boundaryAmbiguous,
+        confirmed: !!r?.confirmed
+      }))
+      const confirmedFailure = !success && this._hasConfirmedFailure(results)
+      const finalResult = success ? result : this._pickInformativeResult(results)
+      const finalStatus = success ? 'success' : (confirmedFailure ? 'failed' : 'uncertain')
       ExchangePlanManager.updatePlan(plan.id, {
-        status: success ? 'success' : 'failed',
-        result: result || results[0] || null,
+        status: finalStatus,
+        result: finalResult || null,
+        attempts,
         finishedAt: Date.now()
       })
-      await this._notifyResult(plan, success, result, results)
-      return { success, result, results }
+      const attemptText = attempts.length
+        ? attempts.map(a => `线程${a.thread ?? '?'}:${a.retcode ?? '?'}${a.message ? `(${a.message})` : ''}`).join('；')
+        : '无结果'
+      const statusText = finalStatus === 'success' ? '成功' : (finalStatus === 'failed' ? '失败' : '未确认')
+      logger.mark(`[兑换插件]计划 ${plan.id} 执行结束：${statusText}；${attemptText}`)
+      await this._notifyResult(plan, success, result, results, { uncertain: finalStatus === 'uncertain' })
+      return { success, result: finalResult || result, results, status: finalStatus }
     } finally {
       this.running.delete(plan.id)
       this.timers.delete(plan.id)
@@ -305,9 +337,13 @@ class ExchangeScheduler {
 
   async _doExchange (plan, mysApi, threadIndex, retryCount, stopSignal, planTag = '', gateKey = '', windowMs = DEFAULT_EXCHANGE_WINDOW_MS) {
     const retryInterval = Number(Cfg.get('exchange.retryInterval', 200))
-    const gateMax = Number(Cfg.get('exchange.threadCount', 3))
+    const boundaryGraceMs = Math.max(0, Number(Cfg.get('exchange.boundaryGraceMs', 3000)) || 0)
+    const threadCount = Math.max(1, Number(Cfg.get('exchange.threadCount', 3)) || 3)
+    const accountConcurrency = Math.max(1, Number(Cfg.get('exchange.accountConcurrency', 1)) || 1)
+    const gateMax = Math.min(threadCount, accountConcurrency)
     const logTag = planTag ? `${planTag}][线程${threadIndex}` : `线程${threadIndex}`
-    const deadline = Math.max(plan.exchangeTime * 1000, Date.now()) + windowMs
+    const deadline = Math.max(plan.exchangeTime * 1000, clock.now()) + windowMs
+    const boundaryUntil = plan.exchangeTime * 1000 + boundaryGraceMs
     let lastResult = null
     let attempt = 0
     let extraHeaders = {}
@@ -319,7 +355,7 @@ class ExchangeScheduler {
         break
       }
       if (attempt > 0) {
-        if (attempt >= retryCount + 1 && Date.now() >= deadline) break
+        if (attempt >= retryCount + 1 && clock.now() >= deadline) break
         if (attempt >= 50) break
       }
 
@@ -373,8 +409,18 @@ class ExchangeScheduler {
           elapsed
         }
 
+        if (cls.kind === 'network') {
+          lastResult.message = '提交后未能确认结果，请到米游社兑换记录核实'
+          lastResult.uncertain = true
+          lastResult.confirmed = false
+          stopSignal.stopped = true
+          logger.warn(`[兑换插件][${logTag}]${lastResult.message}（${res?.message || '网络异常/超时'}）`)
+          return lastResult
+        }
+
         if (cls.kind === 'auth') {
           lastResult.loginExpired = true
+          lastResult.confirmed = true
           if (!stopSignal.refreshed) {
             stopSignal.refreshed = true
             logger.mark(`[兑换插件][${logTag}]命中 -100，尝试用 xiaoyao 刷新凭据一次`)
@@ -395,20 +441,33 @@ class ExchangeScheduler {
         }
 
         if (cls.kind === 'signature' || cls.kind === 'limit' || cls.kind === 'terminal') {
+          if (cls.kind === 'terminal' &&
+              BOUNDARY_AMBIGUOUS_CODES.has(Number(res?.retcode)) &&
+              clock.now() < boundaryUntil &&
+              clock.now() < deadline) {
+            lastResult.boundaryAmbiguous = true
+            logger.mark(`[兑换插件][${logTag}]开售边界内收到 retcode=${res.retcode}（${res.message || ''}），暂不判定失败，继续尝试`)
+            if (attempt >= 50) break
+            await new Promise(r => setTimeout(r, retryInterval + Math.floor(Math.random() * 100)))
+            attempt++
+            continue
+          }
           lastResult.message = failureMessage(res, cls.kind)
+          lastResult.confirmed = true
           stopSignal.stopped = true
           logger.warn(`[兑换插件][${logTag}]确定性失败（${lastResult.message}），停止全部线程`)
           return lastResult
         }
 
         if (cls.kind === 'notOpenYet') {
-          const sinceStart = Date.now() - plan.exchangeTime * 1000
-          if (sinceStart < EXCHANGE_START_GRACE_MS && Date.now() < deadline) {
+          const sinceStart = clock.now() - plan.exchangeTime * 1000
+          if (sinceStart < EXCHANGE_START_GRACE_MS && clock.now() < deadline) {
             await new Promise(r => setTimeout(r, retryInterval))
             attempt++
             continue
           }
           lastResult.message = '不在商品可兑换时间中（商品可能已被抢空或未到开售时间）'
+          lastResult.confirmed = true
           stopSignal.stopped = true
           return lastResult
         }
@@ -444,21 +503,21 @@ class ExchangeScheduler {
 
         if (cls.kind === 'rateLimit') {
           let backoff = Math.min(retryInterval * 2 * Math.pow(2, attempt), 10000) + Math.floor(Math.random() * 300)
-          if (Date.now() - plan.exchangeTime * 1000 < EXCHANGE_START_GRACE_MS) backoff = Math.min(backoff, 800)
-          if (attempt >= retryCount && Date.now() + backoff >= deadline) break
+          if (clock.now() - plan.exchangeTime * 1000 < EXCHANGE_START_GRACE_MS) backoff = Math.min(backoff, 800)
+          if (attempt >= retryCount && clock.now() + backoff >= deadline) break
           await new Promise(r => setTimeout(r, backoff))
           attempt++
           continue
         }
 
         logger.warn(`[兑换插件][${logTag}]兑换失败: retcode=${res?.retcode}, msg=${res?.message}, 耗时 ${elapsed}ms, 第${attempt + 1}次`)
-        if (attempt >= retryCount && Date.now() + retryInterval >= deadline) break
+        if (attempt >= retryCount && clock.now() + retryInterval >= deadline) break
         await new Promise(r => setTimeout(r, retryInterval + Math.floor(Math.random() * 100)))
         attempt++
       } catch (e) {
         logger.error(`[兑换插件][${logTag}]兑换异常: ${e.message}, 第${attempt + 1}次`)
         lastResult = { success: false, retcode: -1, message: e.message, thread: threadIndex }
-        if (attempt >= retryCount && Date.now() + retryInterval >= deadline) break
+        if (attempt >= retryCount && clock.now() + retryInterval >= deadline) break
         await new Promise(r => setTimeout(r, retryInterval))
         attempt++
       }
@@ -467,7 +526,7 @@ class ExchangeScheduler {
     return lastResult || { success: false, retcode: -2, message: '重试次数耗尽', thread: threadIndex }
   }
 
-  async _notifyResult (plan, success, result, allResults) {
+  async _notifyResult (plan, success, result, allResults, { uncertain = false } = {}) {
     try {
       let msg = ''
       if (success) {
@@ -477,10 +536,7 @@ class ExchangeScheduler {
           `⏱️ 耗时：${result?.elapsed || 0}ms\n` +
           `📝 消息：${result?.message || '成功'}`
       } else {
-        const informativeResult = allResults.find(r => r?.loginExpired) ||
-          allResults.find(r => [ -2102, -2001, 2026, 10101, -10001, -3001 ].includes(Number(r?.retcode))) ||
-          allResults.find(r => ![-429, -1, -2].includes(Number(r?.retcode))) ||
-          result || allResults[0] || {}
+        const informativeResult = this._pickInformativeResult(allResults, result) || {}
         let errorDetail = `📝 错误：${informativeResult?.message || '未知错误'}\n` +
           `🔢 错误码：${informativeResult?.retcode ?? '?'}`
         if (informativeResult?.loginExpired || Number(informativeResult?.retcode) === -100) {
@@ -498,15 +554,40 @@ class ExchangeScheduler {
         if (allResults.length && allResults.every(r => Number(r?.retcode) === -429)) {
           errorDetail += '\n💡 请求过于频繁，可尝试减少兑换线程数'
         }
-        msg = `❌ 兑换失败\n` +
-          `📦 商品：${plan.goodsName}\n` +
-          `💰 价格：${plan.price} 米游币\n` +
-          errorDetail
+        if (allResults.length > 1) {
+          errorDetail += `\n🧵 线程结果：${allResults.map(r => r?.retcode ?? '?').join(' / ')}`
+        }
+        if (uncertain) {
+          errorDetail += '\n💡 开售卡点/系统繁忙/网络异常可能导致结果未确认，请到米游社兑换记录核实，勿重复兑换'
+          msg = `⚠️ 兑换结果未确认\n` +
+            `📦 商品：${plan.goodsName}\n` +
+            `💰 价格：${plan.price} 米游币\n` +
+            errorDetail
+        } else {
+          msg = `❌ 兑换失败\n` +
+            `📦 商品：${plan.goodsName}\n` +
+            `💰 价格：${plan.price} 米游币\n` +
+            errorDetail
+        }
       }
       await Notifier.notifyPlan(plan, msg)
     } catch (e) {
       logger.error(`[兑换插件]通知异常: ${e.message}`)
     }
+  }
+
+  _pickInformativeResult (allResults = [], fallback = null) {
+    const list = (allResults || []).filter(Boolean)
+    return list.find(r => r?.loginExpired) ||
+      list.find(r => [-2102, -2001, 2026, -2109, -2105, 10101, -10001, -3001].includes(Number(r?.retcode))) ||
+      list.find(r => ![-429, -1, -2].includes(Number(r?.retcode))) ||
+      fallback ||
+      list[0] ||
+      null
+  }
+
+  _hasConfirmedFailure (results = []) {
+    return (results || []).some(r => r?.confirmed || r?.loginExpired)
   }
 }
 
