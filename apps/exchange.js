@@ -6,6 +6,7 @@ import Account from '../model/account.js'
 import { GAME_MAP, mapGameBizToKey, gameLabel } from '../model/gameMap.js'
 import { resolveIdentity, contextKey } from '../model/identity.js'
 import { validateGoodForPlan, resolveExchangeTime } from '../model/goodsTime.js'
+import { resolveShopTarget } from '../model/shopTarget.js'
 import { isPrivateEvent, maskContact, formatAddressForDisplay, formatFullAddress } from '../model/privacy.js'
 
 // TRSSYz 的 setContext/getContext/finish 不生效，用内存 Map 替代
@@ -203,18 +204,24 @@ export class Exchange extends plugin {
         return false
       }
       const exchangeTime = checked.exchangeTime
+      const targetType = resolveShopTarget(good)
+      if (targetType === 'unsupported') {
+        await this._reply('❌ 该商品类型暂不支持兑换（仅支持实物商品、游戏角色商品和米游社账号商品）')
+        return false
+      }
 
       // 先确定使用哪个账号，再做重复/余额检查
       let useAccount = account
       let useUid = ''
       let addr = null
 
-      const hasGameBiz = !!good.game_biz
-
-      // 游戏相关商品：自动用当前游戏的主 UID；用户也可在指令中带 UID 指定
-      if (hasGameBiz) {
-        const gameKey = mapGameBizToKey(good.game_biz || '') || 'gs'
-
+      if (targetType === 'role') {
+        // 游戏角色商品：自动用当前游戏的主 UID；用户也可在指令中带 UID 指定
+        const gameKey = mapGameBizToKey(good.game_biz || '')
+        if (!gameKey) {
+          await this._reply(`❌ 暂不支持该游戏商品（game_biz=${good.game_biz || '未知'}）`)
+          return false
+        }
         if (specifiedUid) {
           // 校验用户指定的 UID 是否在该用户绑定列表里
           const verifyAccount = await Account.getByUid(this._identity, specifiedUid, gameKey)
@@ -238,16 +245,30 @@ export class Exchange extends plugin {
           useUid = String(gameAccount.uid)
           useAccount = gameAccount
         }
-      }
-
-      // 始终拉取收货地址（实物商品需要，虚拟商品有地址也不影响）
-      {
+      } else if (targetType === 'account') {
+        // 米游社账号商品：使用当前米游社账号，不需要游戏 UID
+        if (specifiedUid) {
+          await this._reply('❌ 米游社账号商品无需指定游戏 UID')
+          return false
+        }
+        if (!/^\d+$/.test(String(useAccount.ltuid || ''))) {
+          await this._reply('❌ 未找到有效的米游社账号信息，请先使用 #扫码绑定 绑定账号')
+          return false
+        }
+      } else if (targetType === 'address') {
+        // 实物商品：必须有收货地址
+        if (specifiedUid) {
+          await this._reply('❌ 实物商品无需指定游戏 UID')
+          return false
+        }
         const mysApi2 = new MysApi(account.cookie, account.deviceId, account.deviceFp, account.deviceInfo)
         const addrRes = await mysApi2.getAddress(Math.round(Date.now()))
         if (this._commandExpired()) return false
-        if (addrRes.retcode === 0 && addrRes.data?.list?.length) {
-          const addrList = addrRes.data.list
-
+        if (addrRes.retcode !== 0) {
+          logger.warn(`[兑换插件]获取收货地址失败，尝试使用本地缓存: retcode=${addrRes.retcode}, msg=${addrRes.message}`)
+        }
+        const addrList = addrRes.retcode === 0 ? (addrRes.data?.list || []) : []
+        if (addrList.length) {
           if (addrList.length === 1) {
             // 只有一个地址，直接使用
             addr = {
@@ -291,11 +312,19 @@ export class Exchange extends plugin {
             })
             return true
           }
+        } else {
+          // 官方地址列表为空或读取失败时，尝试本地缓存
+          const cachedAddr = await this._getAddress()
+          if (cachedAddr?.id) {
+            addr = cachedAddr
+          } else {
+            await this._reply('❌ 未获取到收货地址，请先在米游社官方商城添加收货地址，或执行 #米游币地址 设置')
+            return false
+          }
         }
-        // 无地址时：虚拟商品仍可继续（不需要地址），实物商品会在兑换时因缺少地址失败
       }
 
-      // 单地址/无地址：直接进入公共创建流程
+      // 单地址或虚拟商品：直接进入公共创建流程
       if (this._commandExpired()) return false
       await this._finalizePlan({ goodsId, good, exchangeTime, useAccount, useUid, addr })
       return false
@@ -390,6 +419,19 @@ export class Exchange extends plugin {
   async _finalizePlan ({ goodsId, good, exchangeTime, useAccount, useUid, addr }) {
     const userId = this._userId
     const identity = this._identity
+    const targetType = resolveShopTarget(good)
+    if (targetType === 'unsupported') {
+      await this._reply('❌ 该商品类型暂不支持兑换')
+      return
+    }
+    if (targetType === 'role' && !useUid) {
+      await this._reply('❌ 角色商品缺少接收 UID，请重新添加计划')
+      return
+    }
+    if (targetType === 'address' && !addr) {
+      await this._reply('❌ 实物商品缺少收货地址，请先执行 #米游币地址 设置')
+      return
+    }
 
     if (ExchangePlanManager.hasPendingByGoodsId(identity, goodsId, useAccount.ltuid)) {
       await this._reply(
@@ -423,26 +465,26 @@ export class Exchange extends plugin {
       logger.warn(`[兑换插件]查询余额失败，跳过余额检查: retcode=${balanceRes.retcode}, msg=${balanceRes.message}`)
     }
 
-    // 始终尝试获取地址；无地址时 scheduler 会补读
-
     const planData = {
       goodsId: String(goodsId),
       goodsName: good.goods_name || good.name || '未命名',
       price: good.price || 0,
       exchangeTime,
-      gameBiz: good.game_biz || '',
+      goodsType: Number(good.type) || 0,
+      targetType,
+      gameBiz: targetType === 'role' ? (good.game_biz || '') : '',
       ltuid: useAccount.ltuid,
       identity,
       route: identity.route,
       aliases: identity.aliases
     }
 
-    // 同时存储 UID 和地址（实物商品可能同时需要两者）
-    if (useUid) {
+    // 角色商品只存 UID / 区服；实物商品只存地址；米游社账号商品使用 ltuid
+    if (targetType === 'role') {
       planData.gameUid = useUid
       planData.region = this._guessRegion(useUid)
     }
-    if (addr) {
+    if (targetType === 'address') {
       planData.addressId = addr.id
       planData.addressText = formatFullAddress(addr)
       planData.addressProvince = addr.province_name || ''
@@ -459,7 +501,8 @@ export class Exchange extends plugin {
       `📦 商品：${plan.goodsName}\n` +
       `💰 价格：${plan.price} 米游币\n` +
       `⏰ 开兑时间：${this._formatTime(plan.exchangeTime)}\n`
-    if (planData.gameUid) replyMsg += `🎮 接收 UID：${planData.gameUid}\n`
+    if (planData.targetType === 'role') replyMsg += `🎮 接收 UID：${planData.gameUid}\n`
+    if (planData.targetType === 'account') replyMsg += '🎯 兑换目标：当前米游社账号\n'
     if (planData.addressText) {
       const privateChat = isPrivateEvent(this.e)
       const shownAddress = addr

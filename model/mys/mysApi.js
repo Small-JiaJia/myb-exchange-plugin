@@ -9,6 +9,47 @@ const VERIFY_KEY = 'bll8iq97cem8'
 // keep-alive 连接池：跨请求复用 TCP/TLS 连接，抢兑请求免握手开销
 const keepAliveAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 30 * 1000 })
 
+/**
+ * 按商品目标类型组装兑换请求体：
+ * - address：只带 address_id
+ * - role：带 uid/region/game_biz，不带 address_id
+ * - account：uid=ltuid、game_biz=bbs、address_id=0
+ */
+export function buildExchangeBody (goodsId, target = {}) {
+  const bodyObj = {
+    app_id: 1,
+    point_sn: 'myb',
+    goods_id: String(goodsId),
+    exchange_num: 1
+  }
+  const targetType = String(target?.type || '')
+  if (targetType === 'address') {
+    const addressId = String(target.addressId ?? '')
+    if (!/^\d+$/.test(addressId)) throw new Error('收货地址无效')
+    bodyObj.address_id = Number(addressId)
+    return bodyObj
+  }
+  if (targetType === 'role') {
+    const uid = String(target.uid ?? '')
+    const region = String(target.region ?? '')
+    const gameBiz = String(target.gameBiz ?? '')
+    if (!/^\d+$/.test(uid) || !region || !gameBiz) throw new Error('角色兑换参数不完整')
+    bodyObj.uid = uid
+    bodyObj.region = region
+    bodyObj.game_biz = gameBiz
+    return bodyObj
+  }
+  if (targetType === 'account') {
+    const ltuid = String(target.ltuid ?? '')
+    if (!/^\d+$/.test(ltuid)) throw new Error('米游社账号无效')
+    bodyObj.uid = ltuid
+    bodyObj.game_biz = 'bbs'
+    bodyObj.address_id = 0
+    return bodyObj
+  }
+  throw new Error('不支持的兑换目标类型')
+}
+
 export default class MysApi {
   constructor (cookie = '', deviceId = '', deviceFp = '', deviceInfo = null) {
     this.cookie = String(cookie || '')
@@ -205,18 +246,8 @@ export default class MysApi {
     })
   }
 
-  async exchange (goodsId, addressId = '', uid = '', region = '', gameBiz = '', extraHeaders = {}) {
-    const bodyObj = {
-      app_id: 1,
-      point_sn: 'myb',
-      goods_id: String(goodsId),
-      exchange_num: 1
-    }
-    if (addressId) bodyObj.address_id = String(addressId)
-    if (uid) bodyObj.uid = String(uid)
-    if (region) bodyObj.region = region
-    if (gameBiz) bodyObj.game_biz = gameBiz
-
+  async exchange (goodsId, target = {}, extraHeaders = {}) {
+    const bodyObj = buildExchangeBody(goodsId, target)
     return this.request(mysTool.goodsApi.exchange, {
       method: 'post',
       headers: this.getExchangeHeaders(extraHeaders),

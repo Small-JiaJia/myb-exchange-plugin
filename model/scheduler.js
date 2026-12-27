@@ -8,6 +8,7 @@ import { classifyResult, failureMessage, BOUNDARY_AMBIGUOUS_CODES } from './erro
 import { mapGameBizToKey } from './gameMap.js'
 import { planIdentity } from './identity.js'
 import { maskAddress } from './privacy.js'
+import { isSupportedShopTarget } from './shopTarget.js'
 import clock from './clock.js'
 
 const EXCHANGE_START_GRACE_MS = 3000
@@ -155,6 +156,17 @@ class ExchangeScheduler {
     return false
   }
 
+  async _failBeforeExchange (plan, message) {
+    logger.error(`[兑换插件]计划 ${plan.id} ${message}`)
+    ExchangePlanManager.updatePlan(plan.id, {
+      status: 'failed',
+      result: { success: false, retcode: -1, message },
+      finishedAt: Date.now()
+    })
+    await this._notifyResult(plan, false, { message }, [])
+    return { success: false }
+  }
+
   async executePlan (plan) {
     if (this.running.has(plan.id)) return { success: false, reason: 'already-running' }
     this.running.add(plan.id)
@@ -167,46 +179,43 @@ class ExchangeScheduler {
 
       const identity = planIdentity(plan)
       identity.route = plan.route || identity.route
-      const game = mapGameBizToKey(plan.gameBiz) || 'gs'
+      const targetType = String(plan.targetType || '')
+      if (!isSupportedShopTarget(targetType)) {
+        return this._failBeforeExchange(plan, '兑换计划缺少有效商品类型，请删除后重新预约')
+      }
+      if (targetType === 'role' &&
+          (!plan.gameBiz || !mapGameBizToKey(plan.gameBiz) ||
+           !/^\d+$/.test(String(plan.gameUid || '')) || !plan.region)) {
+        return this._failBeforeExchange(plan, '兑换计划缺少角色 UID/区服信息，请删除后重新预约')
+      }
+      if (targetType === 'account' && !/^\d+$/.test(String(plan.ltuid || ''))) {
+        return this._failBeforeExchange(plan, '兑换计划缺少米游社账号信息，请删除后重新预约')
+      }
 
       const accountPromise = (async () => {
-        if (plan.gameUid) {
+        if (targetType === 'role') {
+          const game = mapGameBizToKey(plan.gameBiz)
           const acc = await Account.getByUid(identity, plan.gameUid, game)
-          if (acc) return { account: acc, source: `UID ${plan.gameUid} (${game})` }
+          return { account: acc, source: acc ? `UID ${plan.gameUid} (${game})` : '' }
         }
-        const acc = await Account.get(identity, game)
-        return { account: acc, source: acc ? '默认账号' : '' }
+        const accounts = await Account.listAccounts(identity)
+        const acc = accounts.find(a => String(a.ltuid) === String(plan.ltuid))
+        return { account: acc || null, source: acc ? `账号 ${plan.ltuid}` : '' }
       })()
       const warmupMysApi = new MysApi('')
       const warmupPromise = warmupMysApi.warmup()
 
       const { account, source: accountSource } = await accountPromise
       if (!account?.cookie) {
-        const message = '未找到可用凭据，请先发送 #扫码绑定'
-        logger.error(`[兑换插件]用户 ${plan.userId} 无可用凭据，跳过兑换`)
-        ExchangePlanManager.updatePlan(plan.id, {
-          status: 'failed',
-          result: { success: false, retcode: -1, message },
-          finishedAt: Date.now()
-        })
-        await this._notifyResult(plan, false, { message }, [])
-        return { success: false }
+        return this._failBeforeExchange(plan, '未找到可用凭据，请先发送 #扫码绑定')
       }
 
       await warmupPromise
 
-      if (!plan.addressId) {
+      if (targetType === 'address' && !/^\d+$/.test(String(plan.addressId || ''))) {
         const addr = await _readAddressFromStorage(plan.userId)
-        if (!addr) {
-          const message = '缺少收货地址，请先执行 #米游币地址 设置'
-          logger.error(`[兑换插件]计划 ${plan.id} ${message}`)
-          ExchangePlanManager.updatePlan(plan.id, {
-            status: 'failed',
-            result: { success: false, retcode: -1, message },
-            finishedAt: Date.now()
-          })
-          await this._notifyResult(plan, false, { message }, [])
-          return { success: false }
+        if (!addr?.id || !/^\d+$/.test(String(addr.id))) {
+          return this._failBeforeExchange(plan, '缺少收货地址，请先执行 #米游币地址 设置')
         }
         ExchangePlanManager.updatePlan(plan.id, { addressId: addr.id, addressText: addr.addr_ext })
         plan = { ...plan, addressId: addr.id, addressText: addr.addr_ext }
@@ -238,8 +247,16 @@ class ExchangeScheduler {
       const tasks = []
       const planTag = String(plan.id).split('_').pop()
       const gateKey = `ltuid_${account.ltuid || account.uid || 'default'}`
+      const exchangeTarget = {
+        type: targetType,
+        ltuid: plan.ltuid,
+        addressId: plan.addressId,
+        uid: plan.gameUid,
+        region: plan.region,
+        gameBiz: plan.gameBiz
+      }
       for (let i = 0; i < threadCount; i++) {
-        tasks.push(this._doExchange(plan, sharedMysApi, i, retryCount, stopSignal, planTag, gateKey, windowMs))
+        tasks.push(this._doExchange(plan, sharedMysApi, i, retryCount, stopSignal, planTag, gateKey, windowMs, exchangeTarget))
         if (i < threadCount - 1) await new Promise(r => setTimeout(r, sleepTime))
       }
 
@@ -335,7 +352,7 @@ class ExchangeScheduler {
     }
   }
 
-  async _doExchange (plan, mysApi, threadIndex, retryCount, stopSignal, planTag = '', gateKey = '', windowMs = DEFAULT_EXCHANGE_WINDOW_MS) {
+  async _doExchange (plan, mysApi, threadIndex, retryCount, stopSignal, planTag = '', gateKey = '', windowMs = DEFAULT_EXCHANGE_WINDOW_MS, exchangeTarget = null) {
     const retryInterval = Number(Cfg.get('exchange.retryInterval', 200))
     const boundaryGraceMs = Math.max(0, Number(Cfg.get('exchange.boundaryGraceMs', 3000)) || 0)
     const threadCount = Math.max(1, Number(Cfg.get('exchange.threadCount', 3)) || 3)
@@ -375,10 +392,7 @@ class ExchangeScheduler {
           mysApi.cookie = stopSignal.credential.cookie
           res = await mysApi.exchange(
             plan.goodsId,
-            plan.addressId,
-            plan.gameUid,
-            plan.region,
-            plan.gameBiz,
+            exchangeTarget,
             extraHeaders
           )
         } finally {

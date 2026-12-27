@@ -58,6 +58,8 @@ class ExchangePlanManager {
       goodsName: plan.goodsName || '',
       price: Number(plan.price) || 0,
       exchangeTime: Number(plan.exchangeTime) || 0,
+      goodsType: Number(plan.goodsType) || 0,
+      targetType: String(plan.targetType || ''),
       gameBiz: plan.gameBiz || '',
       gameUid: plan.gameUid ? String(plan.gameUid) : '',
       ltuid: plan.ltuid ? String(plan.ltuid) : '',
