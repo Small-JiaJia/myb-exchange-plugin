@@ -3,6 +3,7 @@ import MysApi from '../model/mys/mysApi.js'
 import Account from '../model/account.js'
 import { resolveIdentity, contextKey } from '../model/identity.js'
 import { isPrivateEvent, formatAddressForDisplay, maskContact } from '../model/privacy.js'
+import { getAddress, saveAddress } from '../model/addressStore.js'
 
 // TRSSYz 的 setContext/getContext/finish 不生效，用内存 Map 替代
 const pendingAddressMap = new Map() // adapter:botId:userId -> { addresses, timer }
@@ -161,32 +162,14 @@ export class Address extends plugin {
   }
 
   async _saveAddress (addr) {
-    const data = {
-      id: String(addr.id),
-      addr_ext: addr.addr_ext || addr.connect_addr || '',
-      province_name: addr.province_name || '',
-      city_name: addr.city_name || '',
-      county_name: addr.county_name || '',
-      connect_name: addr.connect_name || '',
-      connect_mobile: addr.connect_mobile || ''
-    }
-    const json = JSON.stringify(data)
-    // Redis 缓存（30天）
-    await redis.set(`myb_exchange_address:${this._userId}`, json, { EX: 30 * 24 * 3600 })
-    // 文件兜底：Redis 重启会清空内存，文件不会丢
-    const { default: Cfg } = await import('../model/Cfg.js')
-    Cfg.setData(`address_${this._userId}.json`, data)
+    // Redis 缓存（30天）+ 文件兜底由 addressStore 统一负责
+    await saveAddress(this._userId, addr)
   }
 
   async _listAddress () {
-    const addrStr = await redis.get(`myb_exchange_address:${this._userId}`)
-    if (addrStr) {
-      try {
-        const addr = JSON.parse(addrStr)
-        await this.reply(this._formatAddressMsg(addr, isPrivateEvent(this.e), '当前收货地址'))
-      } catch {
-        await this.reply('⚠️ 地址数据异常，请重新设置')
-      }
+    const addr = await getAddress(this._userId)
+    if (addr) {
+      await this.reply(this._formatAddressMsg(addr, isPrivateEvent(this.e), '当前收货地址'))
     } else {
       await this.reply('⚠️ 还未设置收货地址')
     }

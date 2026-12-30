@@ -69,7 +69,8 @@ class HealthChecker {
 
     const mysApi = new MysApi(testAccount.cookie, testAccount.deviceId, testAccount.deviceFp, testAccount.deviceInfo)
     try {
-      const res = await mysApi.getGoodList('hk4e', 1, 5)
+      const game = String(Cfg.get('healthCheck.game', 'hk4e') || 'hk4e')
+      const res = await mysApi.getGoodList(game, 1, 5)
       results.push(res.retcode === 0 && res.data?.list
         ? { name: '商品列表接口', ok: true, message: '正常' }
         : { name: '商品列表接口', ok: false, message: `retcode=${res.retcode}, msg=${res.message || '未知错误'}` })

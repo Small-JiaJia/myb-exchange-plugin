@@ -34,6 +34,7 @@ const FIELDS = [
   { field: 'exchange.retryCount', type: 'int', min: 0, max: 20, default: 2 },
   { field: 'exchange.retryInterval', type: 'int', min: 50, max: 10000, default: 200 },
   { field: 'exchange.timeout', type: 'number', min: 1, max: 120, default: 15 },
+  { field: 'exchange.prewarmBeforeMs', type: 'int', min: 0, max: 600000, default: 90000 },
   { field: 'exchange.preExchangeTime', type: 'int', min: 0, max: 60000, default: 2000 },
   { field: 'exchange.sleepTime', type: 'int', min: 0, max: 5000, default: 100 },
   { field: 'exchange.exchangeWindowMs', type: 'int', min: 1000, max: 60000, default: 5000 },
@@ -144,6 +145,13 @@ export function supportGuoba () {
           bottomHelpMessage: '单个 HTTP 请求的超时时间，默认 15 秒',
           component: 'InputNumber',
           componentProps: { min: 1, max: 120, step: 1 }
+        },
+        {
+          field: 'exchange.prewarmBeforeMs',
+          label: '开售前预热提前量（毫秒）',
+          bottomHelpMessage: '开售前多久预热待执行计划的账号/设备；默认 90000ms（90 秒），0 为关闭',
+          component: 'InputNumber',
+          componentProps: { min: 0, max: 600000, step: 1000 }
         },
         {
           field: 'exchange.preExchangeTime',

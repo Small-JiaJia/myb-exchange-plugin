@@ -9,7 +9,7 @@
 export const TERMINAL_CODES = new Set([-2102, -2001, 2026, -2109, -2105])
 export const BOUNDARY_AMBIGUOUS_CODES = new Set([-2102, -2001, 2026])
 export const CHALLENGE_CODES = new Set([1034, 1028, 5003, 10035, 10041])
-export const SIGNATURE_CODES = new Set([-10001, -3001])
+export const SIGNATURE_CODES = new Set([-10001, -3001, -3005])
 export const LIMIT_CODES = new Set([10101])
 export const AUTH_CODES = new Set([-100, -101, 10001])
 

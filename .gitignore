@@ -19,8 +19,13 @@ Thumbs.db
 # 用户数据（隐私，禁止上传）
 data/
 config/config.yaml
+
+# 本地维护文档、回归套件与协作约定（暂不公开）
 docs/
 tests/
+AGENTS.md
+.workbuddy/
+.workbuddy-ai/
 
 # 临时文件
 temp/

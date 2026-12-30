@@ -5,9 +5,14 @@ import Scheduler from '../model/scheduler.js'
 import Account from '../model/account.js'
 import { GAME_MAP, mapGameBizToKey, gameLabel } from '../model/gameMap.js'
 import { resolveIdentity, contextKey } from '../model/identity.js'
-import { validateGoodForPlan, resolveExchangeTime } from '../model/goodsTime.js'
+import { validateGoodForPlan } from '../model/goodsTime.js'
 import { resolveShopTarget } from '../model/shopTarget.js'
-import { isPrivateEvent, maskContact, formatAddressForDisplay, formatFullAddress } from '../model/privacy.js'
+import { fetchAllGoods, selectDisplayGoods } from '../model/goodsCatalog.js'
+import { buildPlanData, buildPlanAddedMessage } from '../model/planBuilder.js'
+import { groupPlansByAccount, buildTextPlanList } from '../model/planView.js'
+import { getAddress, saveAddress } from '../model/addressStore.js'
+import { formatTimestamp } from '../model/timeFormat.js'
+import { isPrivateEvent, maskContact, formatAddressForDisplay } from '../model/privacy.js'
 
 // TRSSYz 的 setContext/getContext/finish 不生效，用内存 Map 替代
 const pendingExchangeConfirmMap = new Map() // adapter:botId:userId -> context
@@ -134,27 +139,15 @@ export class Exchange extends plugin {
     if (this._commandExpired()) return false
 
     const mysApi = new MysApi(account.cookie, account.deviceId, account.deviceFp, account.deviceInfo)
-    const allGoods = []
-    let page = 1
-    while (page <= 5) {
-      const res = await mysApi.getGoodList(gameKey, page, 20)
-      if (this._commandExpired()) return false
-      if (res.retcode !== 0 || !res.data?.list) break
-      const list = res.data.list
-      if (!list.length) break
-      allGoods.push(...list)
-      const total = res.data.total
-      if (total && allGoods.length >= total) break
-      page++
-    }
+    const allGoods = await fetchAllGoods(mysApi, gameKey, { shouldStop: () => this._commandExpired() })
+    if (this._commandExpired()) return false
 
     if (!allGoods.length) {
       await this._reply('❌ 未找到商品列表')
       return false
     }
 
-    const timeGoods = allGoods.filter(g => resolveExchangeTime(g) > 0)
-    const displayGoods = (timeGoods.length ? timeGoods : allGoods.slice(0, 20)).slice(0, 20)
+    const displayGoods = selectDisplayGoods(allGoods)
 
     if (index > displayGoods.length) {
       await this._reply(`❌ 序号超出范围，当前共 ${displayGoods.length} 个限时商品`)
@@ -281,7 +274,7 @@ export class Exchange extends plugin {
               connect_mobile: addrList[0].connect_mobile || ''
             }
           } else {
-            const cachedAddr = await this._getAddress()
+            const cachedAddr = await getAddress(this._userId)
             const privateChat = isPrivateEvent(this.e)
             // 群聊不展示完整地址与收件人/手机号；只展示脱敏信息并允许按序号选择
             let addrMsg = privateChat
@@ -314,7 +307,7 @@ export class Exchange extends plugin {
           }
         } else {
           // 官方地址列表为空或读取失败时，尝试本地缓存
-          const cachedAddr = await this._getAddress()
+          const cachedAddr = await getAddress(this._userId)
           if (cachedAddr?.id) {
             addr = cachedAddr
           } else {
@@ -333,14 +326,6 @@ export class Exchange extends plugin {
       await this._reply(`❌ 添加兑换计划时发生错误：${e.message}\n请检查账号状态或稍后再试`)
       return false
     }
-  }
-
-  _guessRegion (uid) {
-    if (!uid) return ''
-    uid = String(uid)
-    const first = uid[0]
-    if (first === '5') return 'cn_qd01'
-    return 'cn_gf01'
   }
 
   /** 用户多地址时的确认回调（原 setContext 方式，现改为兜底规则触发） */
@@ -386,20 +371,8 @@ export class Exchange extends plugin {
     }
 
     const chosen = addrList[idx]
-    const addr = {
-      id: String(chosen.id),
-      addr_ext: chosen.addr_ext || chosen.connect_addr || '',
-      province_name: chosen.province_name || '',
-      city_name: chosen.city_name || '',
-      county_name: chosen.county_name || '',
-      connect_name: chosen.connect_name || '',
-      connect_mobile: chosen.connect_mobile || ''
-    }
-
-    // 同时更新地址缓存
-    const addrKey = `myb_exchange_address:${this._userId}`
-    await redis.set(addrKey, JSON.stringify(addr), { EX: 30 * 24 * 3600 })
-    Cfg.setData(`address_${this._userId}.json`, addr)
+    // 同时更新地址缓存（Redis + 文件兜底由 addressStore 统一负责）
+    const addr = await saveAddress(this._userId, chosen)
 
     this._clearPendingExchangeConfirm(key)
 
@@ -465,119 +438,29 @@ export class Exchange extends plugin {
       logger.warn(`[兑换插件]查询余额失败，跳过余额检查: retcode=${balanceRes.retcode}, msg=${balanceRes.message}`)
     }
 
-    const planData = {
-      goodsId: String(goodsId),
-      goodsName: good.goods_name || good.name || '未命名',
-      price: good.price || 0,
-      exchangeTime,
-      goodsType: Number(good.type) || 0,
-      targetType,
-      gameBiz: targetType === 'role' ? (good.game_biz || '') : '',
-      ltuid: useAccount.ltuid,
-      identity,
-      route: identity.route,
-      aliases: identity.aliases
-    }
-
-    // 角色商品只存 UID / 区服；实物商品只存地址；米游社账号商品使用 ltuid
-    if (targetType === 'role') {
-      planData.gameUid = useUid
-      planData.region = this._guessRegion(useUid)
-    }
-    if (targetType === 'address') {
-      planData.addressId = addr.id
-      planData.addressText = formatFullAddress(addr)
-      planData.addressProvince = addr.province_name || ''
-      planData.addressCity = addr.city_name || ''
-      planData.addressCounty = addr.county_name || ''
-    }
+    const planData = buildPlanData({ goodsId, good, exchangeTime, useAccount, useUid, addr, identity })
 
     if (this._commandExpired()) return
     const plan = ExchangePlanManager.addPlan(identity, planData)
     const scheduled = Scheduler.schedulePlan(plan)
 
-    let replyMsg =
-      `🎉 兑换计划已添加！\n` +
-      `📦 商品：${plan.goodsName}\n` +
-      `💰 价格：${plan.price} 米游币\n` +
-      `⏰ 开兑时间：${this._formatTime(plan.exchangeTime)}\n`
-    if (planData.targetType === 'role') replyMsg += `🎮 接收 UID：${planData.gameUid}\n`
-    if (planData.targetType === 'account') replyMsg += '🎯 兑换目标：当前米游社账号\n'
-    if (planData.addressText) {
-      const privateChat = isPrivateEvent(this.e)
-      const shownAddress = addr
-        ? formatAddressForDisplay(addr, privateChat)
-        : formatAddressForDisplay(planData.addressText, privateChat)
-      const contact = privateChat
-        ? [addr?.connect_name, addr?.connect_mobile].filter(Boolean).join(' | ')
-        : maskContact(addr?.connect_name, addr?.connect_mobile)
-      replyMsg += `📍 收货地址：${shownAddress}${privateChat ? '' : '（已脱敏）'}\n`
-      if (contact) replyMsg += `👤 收件人：${contact}\n`
-    }
-    replyMsg += scheduled
-      ? '\n💡 将在开兑前自动开始抢兑'
-      : '\n⚠️ 该商品已过开兑时间，不会自动抢兑'
+    const replyMsg = buildPlanAddedMessage({
+      plan,
+      planData,
+      addr,
+      privateChat: isPrivateEvent(this.e),
+      scheduled
+    })
     await this._reply(replyMsg, true)
   }
 
   async _getOrderedPlans (userId) {
-    const privateChat = isPrivateEvent(this.e)
     const plans = ExchangePlanManager.listUserPlans(this._identity)
     if (!plans.length) {
       return { groups: [], flatList: [], total: 0, accountCount: 0 }
     }
-
     const accounts = await Account.listAccounts(this._identity)
-    const ltuidOrder = accounts.map(a => a.ltuid)
-
-    const groupsMap = {}
-    for (const plan of plans) {
-      const key = plan.ltuid || 'unknown'
-      if (!groupsMap[key]) groupsMap[key] = []
-      groupsMap[key].push(plan)
-    }
-
-    let sortedKeys = ltuidOrder.filter(k => groupsMap[k])
-    if (groupsMap['unknown']) sortedKeys.push('unknown')
-    // 已解绑或 listAccounts 异常时，确保计划仍显示出来
-    for (const k of Object.keys(groupsMap)) {
-      if (!sortedKeys.includes(k)) sortedKeys.push(k)
-    }
-
-    const groups = []
-    const flatList = []
-    let globalIndex = 0
-
-    for (let i = 0; i < sortedKeys.length; i++) {
-      const ltuid = sortedKeys[i]
-      const groupPlans = groupsMap[ltuid]
-      const groupPlansWithIndex = groupPlans.map(p => {
-        globalIndex++
-        return {
-          ...p,
-          globalIndex,
-          timeText: this._formatTime(p.exchangeTime),
-          addressText: privateChat
-            ? (p.addressText || '')
-            : (p.addressText
-                ? formatAddressForDisplay({
-                    province_name: p.addressProvince,
-                    city_name: p.addressCity,
-                    county_name: p.addressCounty,
-                    addr_ext: p.addressText
-                  }, false)
-                : '')
-        }
-      })
-      groups.push({
-        ltuid,
-        accountLabel: `账号${i + 1}`,
-        plans: groupPlansWithIndex
-      })
-      flatList.push(...groupPlansWithIndex)
-    }
-
-    return { groups, flatList, total: flatList.length, accountCount: groups.length }
+    return groupPlansByAccount(plans, accounts, isPrivateEvent(this.e))
   }
 
   async removePlanByIndex () {
@@ -612,7 +495,7 @@ export class Exchange extends plugin {
 
     const e = this.e
     if (!e.runtime) {
-      await this._reply(this._buildTextPlanList(groups, total, accountCount), true)
+      await this._reply(buildTextPlanList(groups, total, accountCount), true)
       return false
     }
 
@@ -625,57 +508,12 @@ export class Exchange extends plugin {
       })
     } catch (err) {
       logger.error(`[兑换插件]计划图片渲染失败: ${err.message}`)
-      await this._reply(this._buildTextPlanList(groups, total, accountCount), true)
+      await this._reply(buildTextPlanList(groups, total, accountCount), true)
     }
     return false
   }
 
-  _buildTextPlanList (groups, total, accountCount) {
-    let msg = '📋 我的兑换计划\n\n'
-    for (let i = 0; i < groups.length; i++) {
-      const group = groups[i]
-      msg += `═══ ${group.accountLabel} ═══\n`
-      for (const plan of group.plans) {
-        const statusText = {
-          pending: '⏳ 待兑换',
-          success: '✅ 兑换成功',
-          failed: '❌ 兑换失败',
-          uncertain: '⚠️ 结果未确认'
-        }[plan.status] || plan.status
-        msg += `${plan.globalIndex}. 📦 ${plan.goodsName}\n`
-        msg += `   💰 ${plan.price} 米游币 | ${statusText}\n`
-        msg += `   ⏰ ${plan.timeText}\n`
-        if (plan.gameUid) msg += `   🎮 UID：${plan.gameUid}\n`
-        if (plan.addressText) msg += `   📍 地址：${plan.addressText}\n`
-        if (plan.result?.message) msg += `   📝 ${plan.result.message}\n`
-        msg += `   ID: ${plan.goodsId}\n\n`
-      }
-    }
-    msg += `共 ${total} 个计划，分布在 ${accountCount} 个账号`
-    return msg
-  }
-
-  async _getAddress () {
-    const key = `myb_exchange_address:${this._userId}`
-    const addrStr = await redis.get(key)
-    if (addrStr) {
-      try { return JSON.parse(addrStr) } catch { return null }
-    }
-    // Redis 为空时从文件兜底读取，并回写 Redis
-    try {
-      const data = Cfg.getData(`address_${this._userId}.json`)
-      if (data?.id) {
-        await redis.set(key, JSON.stringify(data), { EX: 30 * 24 * 3600 })
-        return data
-      }
-    } catch {}
-    return null
-  }
-
   _formatTime (timestamp) {
-    if (!timestamp) return '未知'
-    const d = new Date(timestamp * 1000)
-    const pad = n => String(n).padStart(2, '0')
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+    return formatTimestamp(timestamp)
   }
 }

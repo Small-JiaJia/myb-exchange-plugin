@@ -44,6 +44,7 @@ git clone https://github.com/Small-JiaJia/myb-exchange-plugin.git ./plugins/myb-
 - 若窗口结束只剩系统繁忙/限流/超时等未确认结果，计划显示“⚠️ 结果未确认”，提示到米游社兑换记录核实，不误报确定失败。
 - 自动读取米游社接口响应自带的 HTTP `Date` 头校准本地时钟偏差；无 `Date` 或偏差超过 5 分钟时忽略。
 - `exchange.accountConcurrency`：同一账号并发请求上限，默认 `1`，降低同账号并发导致的系统繁忙/风控。
+- `exchange.prewarmBeforeMs`：开售前账号/设备预热提前量，默认 `90000` 毫秒（90 秒）；启动/计划恢复时也会自动预热。
 - `exchange.commandTimeoutMs`：仅限制 `#米游币兑换` 指令处理时间，默认 `60000` 毫秒，不影响开售窗口持续尝试流程。
 - 面板只写本插件 `config.yaml`；米游社凭据仍由 xiaoyao 管理。
 
