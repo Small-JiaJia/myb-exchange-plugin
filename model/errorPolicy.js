@@ -30,13 +30,18 @@ export function isHighRisk (res) {
   return Number(res?.retcode) === 1028
 }
 
+export function parseRetcode (raw) {
+  const retcode = typeof raw === 'string' && /^-?\d+$/.test(raw) ? Number(raw) : raw
+  return Number.isSafeInteger(retcode) ? retcode : null
+}
+
 export function classifyResult (res) {
-  const retcode = Number(res?.retcode)
+  const retcode = parseRetcode(res?.retcode)
   const message = String(res?.message || '')
-  if (retcode === 0) return { kind: 'success', retryable: false, terminal: false }
-  if (res?.timeout || res?.error || retcode === -1 || retcode === -2) {
-    return { kind: 'network', retryable: true, terminal: false }
+  if (retcode === null || res?.timeout || res?.error || retcode === -1 || retcode === -2) {
+    return { kind: 'network', retryable: false, terminal: false }
   }
+  if (retcode === 0) return { kind: 'success', retryable: false, terminal: false }
   if (SIGNATURE_CODES.has(retcode)) {
     return { kind: 'signature', retryable: false, terminal: true }
   }

@@ -1,15 +1,9 @@
-import Cfg from './model/Cfg.js'
+import Cfg, { toBool } from './model/Cfg.js'
 
 /**
  * 锅巴面板适配：只读写本插件 config/config.yaml。
  * 米游社凭据由 xiaoyao-cvs-plugin 管理，不在本面板配置。
  */
-
-const toBool = (v) => {
-  if (v === true || v === 1 || v === '1' || String(v).toLowerCase() === 'true') return true
-  if (v === false || v === 0 || v === '0' || String(v).toLowerCase() === 'false') return false
-  return undefined
-}
 
 const GAME_OPTIONS = [
   { label: '原神', value: 'hk4e' },
@@ -128,7 +122,7 @@ export function supportGuoba () {
         {
           field: 'exchange.retryCount',
           label: '重试次数',
-          bottomHelpMessage: '在开售窗口内额外尝试的次数，默认 2',
+          bottomHelpMessage: '每个线程在开售窗口内最多额外尝试的次数，默认 2，0 为不重试',
           component: 'InputNumber',
           componentProps: { min: 0, max: 20, step: 1 }
         },
@@ -142,7 +136,7 @@ export function supportGuoba () {
         {
           field: 'exchange.timeout',
           label: '单次请求超时（秒）',
-          bottomHelpMessage: '单个 HTTP 请求的超时时间，默认 15 秒',
+          bottomHelpMessage: '单个 HTTP 请求超时（包含正文读取），默认 15 秒',
           component: 'InputNumber',
           componentProps: { min: 1, max: 120, step: 1 }
         },
@@ -235,7 +229,8 @@ export function supportGuoba () {
         Cfg.init()
         const data = {}
         for (const def of FIELDS) {
-          data[def.field] = Cfg.get(def.field, def.default)
+          const value = Cfg.get(def.field, def.default)
+          data[def.field] = def.type === 'bool' ? toBool(value, def.default) : value
         }
         return data
       },

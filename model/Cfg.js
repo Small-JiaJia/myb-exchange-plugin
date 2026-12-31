@@ -5,6 +5,13 @@ import _ from 'lodash'
 const _path = process.cwd().replace(/\\/g, '/')
 const Path = `${_path}/plugins/myb-exchange-plugin`
 
+export function toBool (value, fallback) {
+  const text = String(value).trim().toLowerCase()
+  if (text === '1' || text === 'true') return true
+  if (text === '0' || text === 'false') return false
+  return fallback
+}
+
 class Cfg {
   constructor () {
     this.config = {}
@@ -90,15 +97,16 @@ class Cfg {
     return true
   }
 
-  getData (name) {
+  getData (name, { strict = false } = {}) {
     const file = `${this.dataPath}/${name}`
-    if (!fs.existsSync(file)) return {}
     try {
       const ext = name.split('.').pop()
       const data = fs.readFileSync(file, 'utf8')
       return ext === 'yaml' ? YAML.parse(data) : JSON.parse(data)
     } catch (e) {
-      logger.error(`[兑换插件]读取数据 ${name} 失败: ${e.message}`)
+      if (e.code === 'ENOENT') return strict ? undefined : {}
+      logger.error(`[兑换插件]读取数据 ${name} 失败`)
+      if (strict) throw e
       return {}
     }
   }
@@ -119,13 +127,13 @@ class Cfg {
   _writeAtomic (file, content) {
     fs.mkdirSync(this.dataPath, { recursive: true })
     const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
-    fs.writeFileSync(tmp, content, 'utf8')
     try {
+      fs.writeFileSync(tmp, content, 'utf8')
       fs.renameSync(tmp, file)
     } catch (e) {
-      // Windows 上目标被占用时 rename 偶发失败，退回覆盖并清理 tmp
-      fs.writeFileSync(file, content, 'utf8')
+      // 原子替换失败时保留原文件，不能改用直接覆盖。
       try { fs.unlinkSync(tmp) } catch {}
+      throw e
     }
   }
 }

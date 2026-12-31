@@ -5,9 +5,9 @@ plugin:
 exchange:
   threadCount: 3
   accountConcurrency: 1
-  retryCount: 2
+  retryCount: 2 # 每线程额外重试上限，0 为不重试
   retryInterval: 200
-  timeout: 15
+  timeout: 15 # 秒，含响应正文读取
   prewarmBeforeMs: 90000
   preExchangeTime: 2000
   sleepTime: 100
@@ -18,7 +18,7 @@ exchange:
 
 healthCheck:
   enable: true
-  intervalDays: 3
+  intervalDays: 3 # 1 至 30 天，长周期分段等待
   hour: 4
   game: hk4e
   notifyOnRecover: true

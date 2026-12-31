@@ -38,7 +38,7 @@ export async function getAddress (userId) {
   try {
     const data = Cfg.getData(`address_${userId}.json`)
     if (data?.id) {
-      await redis.set(key, JSON.stringify(data), { EX: CACHE_TTL_SECONDS })
+      try { await redis.set(key, JSON.stringify(data), { EX: CACHE_TTL_SECONDS }) } catch {}
       return data
     }
   } catch {}
@@ -49,8 +49,13 @@ export async function saveAddress (userId, raw) {
   const addr = normalizeAddress(raw)
   if (!addr) throw new Error('收货地址无效')
   const key = addressCacheKey(userId)
-  await redis.set(key, JSON.stringify(addr), { EX: CACHE_TTL_SECONDS })
   Cfg.setData(`address_${userId}.json`, addr)
+  try {
+    await redis.set(key, JSON.stringify(addr), { EX: CACHE_TTL_SECONDS })
+  } catch {
+    try { await redis.del(key) } catch {}
+    logger.warn('[兑换插件]地址已保存到文件，热缓存更新失败')
+  }
   return addr
 }
 

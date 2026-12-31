@@ -1,8 +1,10 @@
-import Cfg from './Cfg.js'
+import Cfg, { toBool } from './Cfg.js'
 import MysApi from './mys/mysApi.js'
 import Account from './credentials.js'
 import Notifier from './notifier.js'
 import { resolveIdentity } from './identity.js'
+
+const MAX_TIMEOUT = 2147483647
 
 class HealthChecker {
   constructor () {
@@ -11,10 +13,14 @@ class HealthChecker {
   }
 
   init () {
-    if (!Cfg.get('healthCheck.enable', true)) return
+    this.stop()
+    if (!toBool(Cfg.get('healthCheck.enable', true), true)) return
     const intervalDays = Number(Cfg.get('healthCheck.intervalDays', 3))
     const hour = Number(Cfg.get('healthCheck.hour', 4))
-    this._scheduleNext(intervalDays, hour)
+    this._scheduleNext(
+      Number.isInteger(intervalDays) && intervalDays >= 1 && intervalDays <= 30 ? intervalDays : 3,
+      Number.isInteger(hour) && hour >= 0 && hour <= 23 ? hour : 4
+    )
   }
 
   _scheduleNext (intervalDays, hour) {
@@ -23,13 +29,24 @@ class HealthChecker {
     const next = new Date(now)
     next.setDate(now.getDate() + intervalDays)
     next.setHours(hour, 0, 0, 0)
-    const delay = next.getTime() - now.getTime()
-    this.timer = setTimeout(() => {
-      this.runCheck().catch(e => {
-        logger.error(`[兑换插件]健康检测异常: ${e.message}`)
-      }).finally(() => this._scheduleNext(intervalDays, hour))
-    }, delay)
-    this.timer.unref?.()
+    // 长周期分段等待，不能在每段结束时重新计算目标日期。
+    const wait = () => {
+      const delay = next.getTime() - Date.now()
+      const timer = setTimeout(async () => {
+        if (this.timer !== timer) return
+        if (Date.now() < next.getTime()) return wait()
+        try {
+          await this.runCheck()
+        } catch {
+          logger.error('[兑换插件]健康检测异常')
+        } finally {
+          if (this.timer === timer) this._scheduleNext(intervalDays, hour)
+        }
+      }, Math.min(delay, MAX_TIMEOUT))
+      this.timer = timer
+      timer.unref?.()
+    }
+    wait()
   }
 
   async runCheck () {
@@ -41,7 +58,7 @@ class HealthChecker {
       this.lastStatus[r.name] = r.ok
       if (!r.ok && prevOk !== false) {
         await this._notifyMaster(r.name, false, r.message)
-      } else if (r.ok && prevOk === false && Cfg.get('healthCheck.notifyOnRecover', true)) {
+      } else if (r.ok && prevOk === false && toBool(Cfg.get('healthCheck.notifyOnRecover', true), true)) {
         await this._notifyMaster(r.name, true, r.message)
       }
     }

@@ -406,15 +406,13 @@ export class Exchange extends plugin {
       return
     }
 
-    if (ExchangePlanManager.hasPendingByGoodsId(identity, goodsId, useAccount.ltuid)) {
-      await this._reply(
-        `❌ 该账号已添加过该商品的兑换计划，不能重复添加\n\n` +
-        `📦 商品：${good.goods_name || '未命名'}\n` +
-        `💰 价格：${good.price} 米游币\n` +
-        `⏰ 开兑时间：${this._formatTime(exchangeTime)}`
-      )
-      return
-    }
+    const replyDuplicate = () => this._reply(
+      `❌ 该账号已添加过该商品的兑换计划，不能重复添加\n\n` +
+      `📦 商品：${good.goods_name || '未命名'}\n` +
+      `💰 价格：${good.price} 米游币\n` +
+      `⏰ 开兑时间：${this._formatTime(exchangeTime)}`
+    )
+    if (ExchangePlanManager.hasPendingByGoodsId(identity, goodsId, useAccount.ltuid)) return replyDuplicate()
 
     const balanceMysApi = new MysApi(useAccount.cookie, useAccount.deviceId, useAccount.deviceFp, useAccount.deviceInfo)
     const balanceRes = await balanceMysApi.getMybBalance()
@@ -442,6 +440,7 @@ export class Exchange extends plugin {
 
     if (this._commandExpired()) return
     const plan = ExchangePlanManager.addPlan(identity, planData)
+    if (!plan) return replyDuplicate()
     const scheduled = Scheduler.schedulePlan(plan)
 
     const replyMsg = buildPlanAddedMessage({
@@ -480,9 +479,21 @@ export class Exchange extends plugin {
       return false
     }
     const plan = flatList[idx - 1]
+    const submitted = Scheduler.hasSubmitted(plan.id)
+    let removed
+    try {
+      removed = ExchangePlanManager.removePlan(this._identity, plan.id)
+    } catch {
+      await this._reply('删除失败，计划存储异常，原计划仍保留，请及时检查')
+      return false
+    }
+    if (!removed) {
+      await this._reply('计划已变更，请重新查看兑换计划')
+      return false
+    }
     Scheduler.cancelPlan(plan.id)
-    ExchangePlanManager.removePlan(this._identity, plan.id)
-    await this._reply(`🗑️ 已删除第 ${idx} 个兑换计划：${plan.goodsName}`)
+    const note = submitted ? '\n请求已提交，无法撤回，请到米游社兑换记录核实' : ''
+    await this._reply(`🗑️ 已删除第 ${idx} 个兑换计划：${plan.goodsName}${note}`)
     return false
   }
 

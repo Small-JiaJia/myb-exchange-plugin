@@ -3,6 +3,7 @@ import https from 'node:https'
 import mysTool from './mysTool.js'
 import Cfg from '../Cfg.js'
 import clock from '../clock.js'
+import { parseRetcode } from '../errorPolicy.js'
 
 const VERIFY_KEY = 'bll8iq97cem8'
 
@@ -176,9 +177,9 @@ export default class MysApi {
         signal: controller.signal
       })
       clock.observeServerDate(res.headers?.get?.('date'), startedAt, Date.now())
-      clearTimeout(timer)
 
       if (res.status === 429) {
+        res.body?.destroy?.()
         return { retcode: -429, message: '请求过于频繁，请稍后再试', rateLimited: true, httpStatus: 429 }
       }
 
@@ -195,31 +196,31 @@ export default class MysApi {
         if (jsonpMatch) {
           data = JSON.parse(jsonpMatch[1])
         } else {
-          if (!res.ok) {
-            return { retcode: -1, message: `HTTP ${res.status} ${res.statusText || ''}`.trim(), httpStatus: res.status, error: true }
-          }
-          return { retcode: -1, message: '接口返回非 JSON', raw: String(text).slice(0, 120), error: true }
+          return { retcode: -1, message: res.ok ? '接口返回非 JSON' : `HTTP ${res.status}`, httpStatus: res.status, error: true }
         }
       }
 
-      if (typeof data.retcode === 'undefined' && typeof data.status !== 'undefined') {
-        data.retcode = data.status
+      // 兑换必须有明确的业务码，不能把网关 status/code 当作成交凭证。
+      const rawCode = data?.retcode === undefined && url !== mysTool.goodsApi.exchange
+        ? data?.status ?? data?.code : data?.retcode
+      const retcode = parseRetcode(rawCode)
+      if (retcode === null || (!res.ok && retcode === 0)) {
+        return { retcode: -1, message: '接口响应异常或不完整', error: true, httpStatus: res.status }
       }
-      if (typeof data.retcode === 'undefined' && typeof data.code !== 'undefined') {
-        data.retcode = data.code
-      }
+      data.retcode = retcode
       if (data.retcode === -100) data.loginExpired = true
       if (data.retcode === 1028 && !data.message) data.message = '操作过于频繁（high 风控）'
       if (!res.ok) data.httpStatus = res.status
       return data
     } catch (e) {
-      clearTimeout(timer)
-      if (e.name === 'AbortError') {
-        logger.error(`[兑换插件]请求超时 ${url}`)
+      if (controller.signal.aborted || e?.name === 'AbortError') {
+        logger.error('[兑换插件]请求超时')
         return { retcode: -1, message: '请求超时', timeout: true }
       }
-      logger.error(`[兑换插件]请求失败 ${url}: ${e.message}`)
-      return { retcode: -1, message: e.message, error: true }
+      logger.error('[兑换插件]接口请求或响应解析失败')
+      return { retcode: -1, message: '接口请求或响应解析失败', error: true }
+    } finally {
+      clearTimeout(timer)
     }
   }
 
@@ -274,9 +275,9 @@ export default class MysApi {
 
   /** 预热到兑换接口的 TCP/TLS 连接（keep-alive 复用），并实测 RTT */
   async warmup () {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 3000)
     try {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 3000)
       const start = Date.now()
       const url = `${mysTool.goodsApi.list}?app_id=1&point_sn=myb&page_size=1&page=1`
       const res = await fetch(url, {
@@ -289,10 +290,12 @@ export default class MysApi {
         }
       }).catch(() => null)
       if (res) clock.observeServerDate(res.headers?.get?.('date'), start, Date.now())
-      clearTimeout(timer)
+      res?.body?.resume?.()
       this.lastRtt = Date.now() - start
     } catch {
       this.lastRtt = this.lastRtt || 0
+    } finally {
+      clearTimeout(timer)
     }
     return this.lastRtt
   }

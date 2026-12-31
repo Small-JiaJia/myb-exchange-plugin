@@ -3,6 +3,14 @@ import { identityKeys, normalizeIdentity } from './identity.js'
 
 const DATA_FILE = 'exchangePlans.json'
 
+function recoverSubmission (plan) {
+  if (plan.status !== 'pending' || !plan.submissionStarted) return plan
+  return {
+    ...plan, status: 'uncertain',
+    result: { success: false, uncertain: true, message: '提交结果未保存，请到米游社兑换记录核实，勿重复兑换' }
+  }
+}
+
 function planMatches (plan, keys) {
   if (!plan) return false
   const ids = new Set()
@@ -16,35 +24,62 @@ function planMatches (plan, keys) {
 
 class ExchangePlanManager {
   constructor () {
+    this.loadFailed = false
     this.plans = this._load()
   }
 
   _normalize (raw) {
-    if (!raw || typeof raw !== 'object') return null
-    const identity = normalizeIdentity(raw.identity || null, raw.userId || 'stdin')
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !raw.id) return null
+    const aliases = Array.isArray(raw.aliases) ? raw.aliases : []
+    const savedIdentity = raw.identity?.userId
+      ? { ...raw.identity, aliases: Array.isArray(raw.identity.aliases) ? raw.identity.aliases : [] }
+      : raw.userId
+    const identity = normalizeIdentity(savedIdentity, raw.userId || 'stdin')
     return {
       ...raw,
       version: 2,
       userId: String(raw.userId || identity.userId),
-      aliases: [...new Set([...(raw.aliases || []), ...(identity.aliases || []), identity.userId].map(String))],
+      aliases: [...new Set([...aliases, ...identity.aliases, identity.userId].map(String))],
       identity,
       route: raw.route || identity.route || null
     }
   }
 
   _load () {
-    const data = Cfg.getData(DATA_FILE)
-    return (data.plans || []).map(p => this._normalize(p)).filter(Boolean)
+    try {
+      const data = Cfg.getData(DATA_FILE, { strict: true })
+      if (data === undefined) return []
+      if (!Array.isArray(data?.plans)) throw new Error('invalid plans')
+      const plans = data.plans.map(p => this._normalize(p)).filter(Boolean).map(recoverSubmission)
+      if (plans.length !== data.plans.length) logger.warn('[兑换插件]已跳过无效计划记录')
+      return plans
+    } catch {
+      this.loadFailed = true
+      logger.error('[兑换插件]计划文件读取失败或结构异常，已暂停写入，请检查文件后重启')
+      return []
+    }
   }
 
-  _save () {
-    Cfg.setData(DATA_FILE, { version: 2, plans: this.plans })
+  _save (plans) {
+    if (this.loadFailed) throw new Error('计划文件异常，请检查后重启')
+    Cfg.setData(DATA_FILE, { version: 2, plans })
+    this.plans = plans
+  }
+
+  _removeAt (idx) {
+    if (idx < 0) return null
+    const next = this.plans.slice()
+    const [removed] = next.splice(idx, 1)
+    this._save(next)
+    return removed
   }
 
   addPlan (userIdOrIdentity, plan) {
     const identity = plan?.identity
       ? normalizeIdentity(plan.identity)
       : normalizeIdentity(userIdOrIdentity)
+    // 与插入同步执行，避免两个请求在异步余额检查期间同时通过去重。
+    if (this.hasPendingByGoodsId(identity, plan.goodsId, plan.ltuid)) return null
     const id = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
     const newPlan = {
       ...plan,
@@ -74,21 +109,14 @@ class ExchangePlanManager {
       attempts: [],
       createdAt: Date.now()
     }
-    this.plans.push(newPlan)
-    this._save()
+    this._save([...this.plans, newPlan])
     return newPlan
   }
 
   removePlan (userIdOrIdentity, planId) {
     const keys = identityKeys(userIdOrIdentity)
     const idx = this.plans.findIndex(p => p.id === planId && (planMatches(p, keys) || !p.userId))
-    if (idx > -1) {
-      const plan = this.plans[idx]
-      this.plans.splice(idx, 1)
-      this._save()
-      return plan
-    }
-    return null
+    return this._removeAt(idx)
   }
 
   removeByGoodsId (userIdOrIdentity, goodsId, ltuid = '') {
@@ -98,13 +126,7 @@ class ExchangePlanManager {
       p.status === 'pending' &&
       (ltuid ? p.ltuid === String(ltuid) : planMatches(p, keys))
     )
-    if (idx > -1) {
-      const plan = this.plans[idx]
-      this.plans.splice(idx, 1)
-      this._save()
-      return plan
-    }
-    return null
+    return this._removeAt(idx)
   }
 
   listUserPlans (userIdOrIdentity) {
@@ -138,13 +160,22 @@ class ExchangePlanManager {
   }
 
   updatePlan (planId, updates) {
-    const plan = this.plans.find(p => p.id === planId)
-    if (plan) {
-      Object.assign(plan, updates)
-      this._save()
-      return plan
+    const idx = this.plans.findIndex(p => p.id === planId)
+    if (idx < 0) return null
+    const next = this.plans.slice()
+    next[idx] = { ...next[idx], ...updates }
+    this._save(next)
+    return next[idx]
+  }
+
+  finishSubmission (planId, updates) {
+    try {
+      return this.updatePlan(planId, { ...updates, submissionStarted: false })
+    } catch (e) {
+      // 与重启读取保护标记时的状态一致，不再把已提交的任务排入待执行队列。
+      this.plans = this.plans.map(p => p.id === planId ? recoverSubmission(p) : p)
+      throw e
     }
-    return null
   }
 
   getNextPending () {
@@ -160,13 +191,7 @@ class ExchangePlanManager {
 
   removePlanById (planId) {
     const idx = this.plans.findIndex(p => p.id === planId)
-    if (idx > -1) {
-      const plan = this.plans[idx]
-      this.plans.splice(idx, 1)
-      this._save()
-      return plan
-    }
-    return null
+    return this._removeAt(idx)
   }
 }
 

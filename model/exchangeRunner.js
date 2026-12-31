@@ -30,27 +30,24 @@ export async function runExchangeThread ({
   const accountConcurrency = Math.max(1, Number(config.accountConcurrency ?? 1) || 1)
   const gateMax = Math.min(threadCount, accountConcurrency)
   const logTag = planTag ? `${planTag}][线程${threadIndex}` : `线程${threadIndex}`
-  const deadline = Math.max(plan.exchangeTime * 1000, clock.now()) + windowMs
+  const deadline = plan.exchangeTime * 1000 + windowMs
+  const maxRetries = Math.min(49, Math.max(0, Math.trunc(Number(retryCount)) || 0))
   const boundaryUntil = plan.exchangeTime * 1000 + boundaryGraceMs
   let lastResult = null
   let attempt = 0
   let extraHeaders = {}
 
-  while (true) {
+  const canRetry = wait => attempt < maxRetries && !stopSignal.stopped && clock.now() + wait < deadline
+  while (attempt <= maxRetries && clock.now() < deadline) {
     if (stopSignal.stopped) break
     if (stopSignal.captchaHeaders && stopSignal.captchaThread !== null && stopSignal.captchaThread !== threadIndex) {
       logger.debug(`[兑换插件][${logTag}]其它线程已完成验证码处理，本线程退出`)
       break
     }
-    if (attempt > 0) {
-      if (attempt >= retryCount + 1 && clock.now() >= deadline) break
-      if (attempt >= 50) break
-    }
-
     try {
       if (gateKey) {
-        await acquireSlot(gateKey, gateMax)
-        if (stopSignal.stopped ||
+        if (!await acquireSlot(gateKey, gateMax, stopSignal.controller?.signal)) break
+        if (stopSignal.stopped || clock.now() >= deadline ||
             (stopSignal.captchaHeaders && stopSignal.captchaThread !== null && stopSignal.captchaThread !== threadIndex)) {
           releaseSlot(gateKey)
           break
@@ -60,7 +57,13 @@ export async function runExchangeThread ({
       const start = Date.now()
       let res
       try {
+        if (!stopSignal.submitted && stopSignal.beforeSubmit && !stopSignal.beforeSubmit()) {
+          stopSignal.stopped = true
+          break
+        }
+        if (clock.now() >= deadline) break
         mysApi.cookie = stopSignal.credential.cookie
+        stopSignal.submitted = true
         res = await mysApi.exchange(
           plan.goodsId,
           exchangeTarget,
@@ -71,7 +74,8 @@ export async function runExchangeThread ({
       }
       const elapsed = Date.now() - start
 
-      if (Number(res?.retcode) === 0) {
+      const cls = classifyResult(res)
+      if (cls.kind === 'success') {
         stopSignal.stopped = true
         logger.mark(`[兑换插件][${logTag}]兑换成功！${plan.goodsName}，耗时 ${elapsed}ms`)
         return {
@@ -84,7 +88,15 @@ export async function runExchangeThread ({
         }
       }
 
-      const cls = classifyResult(res)
+      if (cls.kind === 'network') {
+        stopSignal.stopped = true
+        const message = '提交后未能确认结果，请到米游社兑换记录核实'
+        logger.warn(`[兑换插件][${logTag}]${message}`)
+        return {
+          success: false, retcode: -1, message, thread: threadIndex, elapsed,
+          uncertain: true, confirmed: false, timeout: !!res?.timeout
+        }
+      }
       lastResult = {
         success: false,
         retcode: res?.retcode,
@@ -94,19 +106,12 @@ export async function runExchangeThread ({
         elapsed
       }
 
-      if (cls.kind === 'network') {
-        lastResult.message = '提交后未能确认结果，请到米游社兑换记录核实'
-        lastResult.uncertain = true
-        lastResult.confirmed = false
-        stopSignal.stopped = true
-        logger.warn(`[兑换插件][${logTag}]${lastResult.message}（${res?.message || '网络异常/超时'}）`)
-        return lastResult
-      }
+      if (stopSignal.stopped) break
 
       if (cls.kind === 'auth') {
         lastResult.loginExpired = true
         lastResult.confirmed = true
-        if (!stopSignal.refreshed) {
+        if (!stopSignal.refreshed && canRetry(0)) {
           stopSignal.refreshed = true
           logger.mark(`[兑换插件][${logTag}]命中 -100，尝试用 xiaoyao 刷新凭据一次`)
           const refreshed = refreshCredential
@@ -134,8 +139,9 @@ export async function runExchangeThread ({
             clock.now() < deadline) {
           lastResult.boundaryAmbiguous = true
           logger.mark(`[兑换插件][${logTag}]开售边界内收到 retcode=${res.retcode}（${res.message || ''}），暂不判定失败，继续尝试`)
-          if (attempt >= 50) break
-          await new Promise(r => setTimeout(r, retryInterval + Math.floor(Math.random() * 100)))
+          const wait = retryInterval + Math.floor(Math.random() * 100)
+          if (!canRetry(wait)) break
+          await new Promise(r => setTimeout(r, wait))
           attempt++
           continue
         }
@@ -149,6 +155,7 @@ export async function runExchangeThread ({
       if (cls.kind === 'notOpenYet') {
         const sinceStart = clock.now() - plan.exchangeTime * 1000
         if (sinceStart < EXCHANGE_START_GRACE_MS && clock.now() < deadline) {
+          if (!canRetry(retryInterval)) break
           await new Promise(r => setTimeout(r, retryInterval))
           attempt++
           continue
@@ -165,6 +172,7 @@ export async function runExchangeThread ({
           stopSignal.stopped = true
           return lastResult
         }
+        if (!canRetry(0)) break
         if (stopSignal.captchaThread === null) stopSignal.captchaThread = threadIndex
         if (stopSignal.captchaThread !== threadIndex) break
 
@@ -191,22 +199,22 @@ export async function runExchangeThread ({
       if (cls.kind === 'rateLimit') {
         let backoff = Math.min(retryInterval * 2 * Math.pow(2, attempt), 10000) + Math.floor(Math.random() * 300)
         if (clock.now() - plan.exchangeTime * 1000 < EXCHANGE_START_GRACE_MS) backoff = Math.min(backoff, 800)
-        if (attempt >= retryCount && clock.now() + backoff >= deadline) break
+        if (!canRetry(backoff)) break
         await new Promise(r => setTimeout(r, backoff))
         attempt++
         continue
       }
 
       logger.warn(`[兑换插件][${logTag}]兑换失败: retcode=${res?.retcode}, msg=${res?.message}, 耗时 ${elapsed}ms, 第${attempt + 1}次`)
-      if (attempt >= retryCount && clock.now() + retryInterval >= deadline) break
-      await new Promise(r => setTimeout(r, retryInterval + Math.floor(Math.random() * 100)))
+      const wait = retryInterval + Math.floor(Math.random() * 100)
+      if (!canRetry(wait)) break
+      await new Promise(r => setTimeout(r, wait))
       attempt++
-    } catch (e) {
-      logger.error(`[兑换插件][${logTag}]兑换异常: ${e.message}, 第${attempt + 1}次`)
-      lastResult = { success: false, retcode: -1, message: e.message, thread: threadIndex }
-      if (attempt >= retryCount && clock.now() + retryInterval >= deadline) break
-      await new Promise(r => setTimeout(r, retryInterval))
-      attempt++
+    } catch {
+      stopSignal.stopped = true
+      const message = '提交后未能确认结果，请到米游社兑换记录核实'
+      logger.error(`[兑换插件][${logTag}]兑换异常：${message}`)
+      return { success: false, retcode: -1, message, thread: threadIndex, uncertain: true, confirmed: false }
     }
   }
 

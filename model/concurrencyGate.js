@@ -5,7 +5,8 @@
 
 const gates = new Map()
 
-export async function acquireSlot (gateKey, max) {
+export async function acquireSlot (gateKey, max, signal) {
+  if (signal?.aborted) return false
   let gate = gates.get(gateKey)
   if (!gate) {
     gate = { active: 0, queue: [] }
@@ -13,9 +14,21 @@ export async function acquireSlot (gateKey, max) {
   }
   if (gate.active < max) {
     gate.active++
-    return
+    return true
   }
-  await new Promise(resolve => gate.queue.push(resolve))
+  return new Promise(resolve => {
+    const grant = () => {
+      signal?.removeEventListener('abort', cancel)
+      resolve(true)
+    }
+    const cancel = () => {
+      const index = gate.queue.indexOf(grant)
+      if (index >= 0) gate.queue.splice(index, 1)
+      resolve(false)
+    }
+    gate.queue.push(grant)
+    signal?.addEventListener('abort', cancel, { once: true })
+  })
 }
 
 export function releaseSlot (gateKey) {

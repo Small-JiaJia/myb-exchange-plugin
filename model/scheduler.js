@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import Cfg from './Cfg.js'
 import ExchangePlanManager from './exchangePlan.js'
 import MysApi from './mys/mysApi.js'
@@ -13,7 +14,6 @@ import { runExchangeThread, DEFAULT_EXCHANGE_WINDOW_MS } from './exchangeRunner.
 import {
   summarizeAttempts,
   pickInformativeResult,
-  hasConfirmedFailure,
   resolveFinalStatus,
   statusLabel,
   buildAttemptLog,
@@ -32,11 +32,11 @@ class ExchangeScheduler {
   constructor () {
     this.timers = new Map()
     this.prewarmTimers = new Map()
-    this.running = new Set()
+    this.running = new Map()
   }
 
   init () {
-    void this._init()
+    this._init().catch(() => logger.error('[兑换插件]初始化调度失败，请检查计划存储'))
   }
 
   async _init () {
@@ -59,12 +59,13 @@ class ExchangeScheduler {
     for (const plan of ExchangePlanManager.listAll()) {
       if (!plan.exchangeTime) continue
       if (now >= plan.exchangeTime * 1000 + expireAfterMs) {
-        this.timers.delete(plan.id)
-        if (this.prewarmTimers.has(plan.id)) {
-          clearTimeout(this.prewarmTimers.get(plan.id))
-          this.prewarmTimers.delete(plan.id)
+        try {
+          ExchangePlanManager.removePlanById(plan.id)
+        } catch {
+          logger.error(`[兑换插件]过期计划 ${plan.id} 删除失败`)
+          continue
         }
-        ExchangePlanManager.removePlanById(plan.id)
+        this.cancelPlan(plan.id)
         logger.debug(`[兑换插件]计划 ${plan.id} (${plan.goodsName}) 已过期，自动删除`)
       }
     }
@@ -79,28 +80,31 @@ class ExchangeScheduler {
   }
 
   schedulePlan (plan) {
+    if (this.running.has(plan.id)) return false
+    this.cancelPlan(plan.id)
+    if (plan.status !== 'pending') return false
     const now = clock.now()
     const exchangeTimeMs = Number(plan.exchangeTime) * 1000
     const preTime = Number(Cfg.get('exchange.preExchangeTime', 2000))
     const windowMs = Number(Cfg.get('exchange.exchangeWindowMs', DEFAULT_EXCHANGE_WINDOW_MS))
     const delay = exchangeTimeMs - now - preTime
 
-    if (this.timers.has(plan.id)) clearTimeout(this.timers.get(plan.id))
-    if (this.prewarmTimers.has(plan.id)) {
-      clearTimeout(this.prewarmTimers.get(plan.id))
-      this.prewarmTimers.delete(plan.id)
-    }
-
-    // 重启恢复：已到点但仍在开售窗口内，立即补执行
-    if (delay <= 0) {
-      if (plan.status === 'pending' && now <= exchangeTimeMs + windowMs && now >= exchangeTimeMs - 1000) {
-        const timer = setTimeout(() => this._trigger(plan.id), 0)
-        this.timers.set(plan.id, timer)
-        logger.mark(`[兑换插件]计划 ${plan.id} 处于开售窗口内，立即执行`)
-        return true
+    if (!Number.isFinite(delay) || now >= exchangeTimeMs + windowMs) {
+      const message = '开售时间无效或已过开售窗口，未提交兑换'
+      try {
+        ExchangePlanManager.updatePlan(plan.id, {
+          status: 'failed', result: { success: false, message }, finishedAt: Date.now()
+        })
+      } catch {
+        logger.error(`[兑换插件]计划 ${plan.id} 状态保存失败`)
       }
-      logger.warn(`[兑换插件]计划 ${plan.id} (${plan.goodsName}) 已过开兑时间，跳过`)
+      logger.warn(`[兑换插件]计划 ${plan.id} ${message}`)
       return false
+    }
+    // 已进入准备期则立即准备；实际提交仍由 executePlan 等待开售。
+    if (delay <= 0) {
+      this.timers.set(plan.id, setTimeout(() => this._trigger(plan.id), 0))
+      return true
     }
 
     const MAX_TIMEOUT = 2147483647
@@ -172,7 +176,7 @@ class ExchangeScheduler {
       this.prewarmTimers.delete(planId)
     }
     const freshPlan = ExchangePlanManager.getPlan(planId)
-    if (!freshPlan) return
+    if (freshPlan?.status !== 'pending') return
     if (this.running.has(planId)) {
       logger.warn(`[兑换插件]计划 ${planId} 正在执行，跳过重复触发`)
       return
@@ -184,6 +188,12 @@ class ExchangeScheduler {
 
   cancelPlan (planId) {
     let cancelled = false
+    const run = this.running.get(planId)
+    if (run) {
+      run.stopped = true
+      run.controller.abort()
+      cancelled = true
+    }
     if (this.timers.has(planId)) {
       clearTimeout(this.timers.get(planId))
       this.timers.delete(planId)
@@ -197,23 +207,35 @@ class ExchangeScheduler {
     return cancelled
   }
 
+  hasSubmitted (planId) {
+    return !!this.running.get(planId)?.submitted
+  }
+
   async _failBeforeExchange (plan, message) {
     logger.error(`[兑换插件]计划 ${plan.id} ${message}`)
-    ExchangePlanManager.updatePlan(plan.id, {
-      status: 'failed',
-      result: { success: false, retcode: -1, message },
-      finishedAt: Date.now()
-    })
+    try {
+      ExchangePlanManager.updatePlan(plan.id, {
+        status: 'failed', submissionStarted: false,
+        result: { success: false, retcode: -1, message },
+        finishedAt: Date.now()
+      })
+    } catch {
+      logger.error(`[兑换插件]计划 ${plan.id} 失败状态保存失败`)
+    }
     await this._notifyResult(plan, false, { message }, [])
     return { success: false }
   }
 
   async executePlan (plan) {
     if (this.running.has(plan.id)) return { success: false, reason: 'already-running' }
-    this.running.add(plan.id)
+    const stopSignal = { stopped: false, submitted: false, controller: new AbortController() }
+    const { signal } = stopSignal.controller
+    const cancelled = () => signal.aborted || ExchangePlanManager.getPlan(plan.id)?.status !== 'pending'
+    const cancelledResult = { success: false, reason: 'cancelled' }
+    this.running.set(plan.id, stopSignal)
     try {
       logger.mark(`[兑换插件]开始执行兑换计划 ${plan.id} (${plan.goodsName})`)
-      if (!ExchangePlanManager.getPlan(plan.id)) {
+      if (cancelled()) {
         logger.warn(`[兑换插件]计划 ${plan.id} 已被删除，取消执行`)
         return { success: false }
       }
@@ -232,15 +254,18 @@ class ExchangeScheduler {
       const warmupPromise = warmupMysApi.warmup()
 
       const { account, source: accountSource } = await accountPromise
+      if (cancelled()) return cancelledResult
       const accountMs = Date.now() - accountStartedAt
       if (!account?.cookie) {
         return this._failBeforeExchange(plan, '未找到可用凭据，请先发送 #扫码绑定')
       }
 
       await warmupPromise
+      if (cancelled()) return cancelledResult
 
       if (targetType === 'address' && !/^\d+$/.test(String(plan.addressId || ''))) {
         const addr = await getAddress(plan.userId)
+        if (cancelled()) return cancelledResult
         if (!addr?.id || !/^\d+$/.test(String(addr.id))) {
           return this._failBeforeExchange(plan, '缺少收货地址，请先执行 #米游币地址 设置')
         }
@@ -256,8 +281,17 @@ class ExchangeScheduler {
       const windowMs = Number(Cfg.get('exchange.exchangeWindowMs', DEFAULT_EXCHANGE_WINDOW_MS))
       const sharedMysApi = new MysApi(account.cookie, account.deviceId, account.deviceFp, account.deviceInfo)
 
-      const stopSignal = {
-        stopped: false,
+      Object.assign(stopSignal, {
+        // 首次获得提交名额后同步落盘，防止进程中断时重启重复提交。
+        beforeSubmit: () => {
+          if (cancelled()) return false
+          try {
+            return !!ExchangePlanManager.updatePlan(plan.id, { submissionStarted: true })
+          } catch {
+            stopSignal.storageFailed = true
+            return false
+          }
+        },
         credential: account,
         identity,
         refreshed: false,
@@ -265,11 +299,18 @@ class ExchangeScheduler {
         captchaThread: null,
         captchaHeaders: null,
         captchaUsed: false
-      }
+      })
 
       // 不提前发 POST：等到服务端校准时间到达开售点
-      const remainMs = plan.exchangeTime * 1000 - clock.now()
-      if (remainMs > 0) await new Promise(r => setTimeout(r, remainMs))
+      while (!cancelled() && clock.now() < plan.exchangeTime * 1000) {
+        const remainMs = plan.exchangeTime * 1000 - clock.now()
+        try {
+          await delay(Math.ceil(remainMs), undefined, { signal })
+        } catch (e) {
+          if (!signal.aborted) throw e
+        }
+      }
+      if (cancelled()) return cancelledResult
 
       const tasks = []
       const planTag = String(plan.id).split('_').pop()
@@ -281,7 +322,7 @@ class ExchangeScheduler {
         threadCount,
         accountConcurrency: Number(Cfg.get('exchange.accountConcurrency', 1))
       }
-      for (let i = 0; i < threadCount; i++) {
+      for (let i = 0; i < threadCount && !stopSignal.stopped; i++) {
         tasks.push(runExchangeThread({
           plan,
           mysApi: sharedMysApi,
@@ -299,6 +340,9 @@ class ExchangeScheduler {
       }
 
       const allResults = await Promise.allSettled(tasks)
+      if (cancelled() && !stopSignal.submitted) return cancelledResult
+      if (stopSignal.storageFailed) return this._failBeforeExchange(plan, '计划存储异常，未提交兑换')
+      if (!stopSignal.submitted) return this._failBeforeExchange(plan, '已过开售窗口，未提交兑换')
       const results = []
       let success = false
       let result = null
@@ -313,15 +357,18 @@ class ExchangeScheduler {
       }
 
       const attempts = summarizeAttempts(results)
-      const confirmedFailure = !success && hasConfirmedFailure(results)
       const finalResult = success ? result : pickInformativeResult(results)
       const finalStatus = resolveFinalStatus(success, results)
-      ExchangePlanManager.updatePlan(plan.id, {
-        status: finalStatus,
-        result: finalResult || null,
-        attempts,
-        finishedAt: Date.now()
-      })
+      try {
+        ExchangePlanManager.finishSubmission(plan.id, {
+          status: finalStatus,
+          result: finalResult || null,
+          attempts,
+          finishedAt: Date.now()
+        })
+      } catch {
+        logger.error(`[兑换插件]计划 ${plan.id} 结果写入失败，保留提交保护标记`)
+      }
       const attemptText = buildAttemptLog(attempts)
       const statusText = statusLabel(finalStatus)
       logger.mark(`[兑换插件]计划 ${plan.id} 执行结束：${statusText}；${attemptText}`)

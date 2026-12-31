@@ -19,7 +19,8 @@ export function summarizeAttempts (results = []) {
 
 export function pickInformativeResult (allResults = [], fallback = null) {
   const list = (allResults || []).filter(Boolean)
-  return list.find(r => r?.loginExpired) ||
+  return list.find(r => r?.uncertain) ||
+    list.find(r => r?.loginExpired) ||
     list.find(r => [-2102, -2001, 2026, -2109, -2105, 10101, -10001, -3001].includes(Number(r?.retcode))) ||
     list.find(r => ![-429, -1, -2].includes(Number(r?.retcode))) ||
     fallback ||
@@ -33,6 +34,7 @@ export function hasConfirmedFailure (results = []) {
 
 export function resolveFinalStatus (success, results = []) {
   if (success) return 'success'
+  if (results.some(r => r?.uncertain)) return 'uncertain'
   return hasConfirmedFailure(results) ? 'failed' : 'uncertain'
 }
 
